@@ -1,0 +1,31 @@
+# Control de versiones y metadatos
+.git
+.gitignore
+
+# Entorno y secretos (solo local; .env.example sí entra al contexto)
+.env
+.env.*
+!.env.example
+
+# Datos de la aplicación (se montan como volúmenes)
+Videos
+processed
+
+# Tooling local de agentes/IA
+.agents
+.claude
+.atl
+
+# Documentación y tareas internas
+odd
+*.md
+
+# Binarios compilados
+streamdavefast
+streamforge
+
+# Artefactos de pruebas
+*.test
+*.out
+coverage.*
+*.prof

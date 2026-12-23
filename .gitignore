@@ -6,9 +6,10 @@ streamforge
 Videos/
 processed/
 
-# Entorno
+# Entorno (solo local; .env.example sí se versiona)
 .env
-.env.local
+.env.*
+!.env.example
 
 # IDE
 .idea/
@@ -21,4 +22,7 @@ processed/
 Thumbs.db
 
 # Tooling AI local (no parte del proyecto)
+.agents/
+.claude/
 .atl/
+skills-lock.json

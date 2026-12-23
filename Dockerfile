@@ -1,30 +1,40 @@
-# Stage 1: Build
-FROM golang:1.25-alpine AS builder
-
-RUN apk add --no-cache git ffmpeg gcc musl-dev linux-headers
+# Stage 1: Build (Go puro, sin cgo)
+FROM golang:1.26-alpine AS builder
 
 WORKDIR /app
 
-COPY go.mod ./
+# Cachear dependencias antes de copiar el código fuente.
+COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
 
-RUN CGO_ENABLED=1 GOOS=linux go build -o streamdavefast .
+# CGO_ENABLED=0: binario estático, no requiere gcc/musl en el builder.
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o streamdavefast .
 
 # Stage 2: Runtime
-FROM alpine:latest
+FROM alpine:3.23
 
-RUN apk add --no-cache ffmpeg ca-certificates
+# FFmpeg para transcodificación; ca-certificates para TLS.
+RUN apk add --no-cache ffmpeg ca-certificates \
+    && adduser -D -H -u 10001 app
 
 WORKDIR /app
 
-RUN mkdir -p Videos processed css && chmod 755 .
+# Directorios de datos en runtime (se montan como volúmenes en Dokploy).
+RUN mkdir -p Videos processed
 
 COPY --from=builder /app/streamdavefast .
 COPY --from=builder /app/index.html .
-COPY --from=builder /app/css ./css
+COPY --from=builder /app/assets ./assets
+
+RUN chown -R app:app /app
+
+USER app
 
 EXPOSE 8080
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+    CMD wget -qO- http://127.0.0.1:8080/health || exit 1
 
 CMD ["./streamdavefast"]
