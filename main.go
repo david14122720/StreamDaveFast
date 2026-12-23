@@ -1,7 +1,11 @@
 package main
 
 import (
+	"bufio"
+	"crypto/subtle"
 	"encoding/json"
+	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -9,12 +13,15 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
 	"time"
 	"web-player-backend/processor"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
 const (
@@ -24,6 +31,15 @@ const (
 	// cacheMaxTotalBytes: aggregate cap. When exceeded, the entry with the oldest
 	// LastAccess is evicted (true LRU, not TTL-only).
 	cacheMaxTotalBytes = 256 * 1024 * 1024
+
+	serverPort = "8080"
+	// maxUploadBytes caps upload request bodies at 2GB.
+	maxUploadBytes int64 = 2 << 30
+	// maxUploadMemory is how much of a multipart upload is buffered in memory.
+	maxUploadMemory int64 = 32 << 20
+	// uploadTimeout bounds read/write deadlines for a single upload request.
+	uploadTimeout = 30 * time.Minute
+	authRealm     = "StreamDaveFast"
 )
 
 var (
@@ -33,6 +49,14 @@ var (
 		New: func() interface{} {
 			return make([]byte, 0, 1024*1024) // Pre-aloca 1MB como base
 		},
+	}
+	allowedVideoExtensions = map[string]struct{}{
+		".mp4":  {},
+		".mkv":  {},
+		".webm": {},
+		".mov":  {},
+		".avi":  {},
+		".m4v":  {},
 	}
 )
 
@@ -52,6 +76,23 @@ type VideoInfo struct {
 }
 
 func main() {
+	hashPasswordFlag := flag.Bool("hash-password", false, "Lee una contraseña por stdin e imprime su hash bcrypt")
+	flag.Parse()
+	if *hashPasswordFlag {
+		hash, err := hashPasswordFromReader(os.Stdin)
+		if err != nil {
+			log.Fatalf("No se pudo generar el hash de la contraseña: %v", err)
+		}
+		fmt.Println(hash)
+		return
+	}
+
+	authUser := os.Getenv("APP_USER")
+	authPasswordHash := os.Getenv("APP_PASSWORD_HASH")
+	if authUser == "" || authPasswordHash == "" {
+		log.Fatal("Configuración incompleta: debes definir APP_USER y APP_PASSWORD_HASH en el entorno (ver .env.example)")
+	}
+
 	// Verificar FFmpeg
 	if err := processor.CheckFFmpeg(); err != nil {
 		fmt.Println("⚠️  ADVERTENCIA: FFmpeg no encontrado. La transcodificación no funcionará.")
@@ -85,30 +126,8 @@ func main() {
 	queue = processor.NewQueue(numWorkers)
 	defer queue.Close()
 
-	// Crear mux para manejar rutas
-	mux := http.NewServeMux()
-
-	// API endpoints
-	mux.HandleFunc("/api/videos", handleListVideos)
-	mux.HandleFunc("/api/videos/", handleGetVideo)
-	mux.HandleFunc("/api/upload", handleUploadVideo)
-	mux.HandleFunc("/api/process", handleProcessVideo)
-	mux.HandleFunc("/api/process/all", handleProcessAllVideos)
-	mux.HandleFunc("/api/jobs", handleListJobs)
-	mux.HandleFunc("/api/jobs/", handleGetJob)
-	mux.HandleFunc("/api/delete", handleDeleteVideo)
-	mux.HandleFunc("/api/stats", handleStats)
-
-	// Servir segmentos DASH con headers correctos
-	mux.HandleFunc("/processed/", handleDASHFiles)
-
-	// Servir videos directos con soporte de Range requests
-	mux.HandleFunc("/Videos/", handleVideoFiles)
-
-	// Servir archivos estáticos del frontend
-	mux.Handle("/", http.FileServer(http.Dir("./")))
-
-	port := "8080"
+	mux := newMux()
+	port := serverPort
 	localIP := getLocalIP()
 
 	fmt.Println("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
@@ -129,11 +148,163 @@ func main() {
 	// conexiones keep-alive colgadas.
 	srv := &http.Server{
 		Addr:              ":" + port,
-		Handler:           corsMiddleware(gzipMiddleware(mux)),
+		Handler:           authMiddleware(authUser, authPasswordHash, corsMiddleware(gzipMiddleware(mux))),
 		ReadHeaderTimeout: 10 * 1e9,
 		IdleTimeout:       120 * 1e9,
 	}
 	log.Fatal(srv.ListenAndServe())
+}
+
+// newMux registra todas las rutas de la aplicación.
+func newMux() *http.ServeMux {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("/health", handleHealth)
+	mux.HandleFunc("/api/videos", handleListVideos)
+	mux.HandleFunc("/api/videos/", handleGetVideo)
+	mux.HandleFunc("/api/upload", handleUploadVideo)
+	mux.HandleFunc("/api/process", handleProcessVideo)
+	mux.HandleFunc("/api/process/all", handleProcessAllVideos)
+	mux.HandleFunc("/api/jobs", handleListJobs)
+	mux.HandleFunc("/api/jobs/", handleGetJob)
+	mux.HandleFunc("/api/delete", handleDeleteVideo)
+	mux.HandleFunc("/api/stats", handleStats)
+
+	// Servir segmentos DASH con headers correctos
+	mux.HandleFunc("/processed/", handleDASHFiles)
+
+	// Servir videos directos con soporte de Range requests
+	mux.HandleFunc("/Videos/", handleVideoFiles)
+
+	// Servir archivos estáticos del frontend
+	mux.Handle("/", http.FileServer(http.Dir("./")))
+
+	return mux
+}
+
+// hashPasswordFromReader lee una línea de contraseña y devuelve su hash bcrypt.
+func hashPasswordFromReader(r io.Reader) (string, error) {
+	line, err := bufio.NewReader(r).ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", err
+	}
+	line = strings.TrimSuffix(line, "\n")
+	line = strings.TrimSuffix(line, "\r")
+	if line == "" {
+		return "", errors.New("la contraseña no puede estar vacía")
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(line), bcrypt.DefaultCost)
+	if err != nil {
+		return "", err
+	}
+	return string(hash), nil
+}
+
+// authMiddleware protege todas las rutas con Basic Auth, excepto /health
+// (el handler de /health solo responde 200 a GET; otros métodos dan 405).
+// Los headers Authorization válidos se cachean en memoria para no repetir
+// bcrypt en cada petición de segmento. Las verificaciones bcrypt de
+// credenciales no cacheadas pasan por un rate limiter global para que un
+// cliente sin credenciales válidas no pueda agotar la CPU.
+func authMiddleware(username, passwordHash string, next http.Handler) http.Handler {
+	return newAuthMiddleware(username, passwordHash, next, time.Now)
+}
+
+// newAuthMiddleware construye el middleware de Basic Auth con un reloj
+// inyectable (now) para testear el rate limiter de forma determinista.
+func newAuthMiddleware(username, passwordHash string, next http.Handler, now func() time.Time) http.Handler {
+	var validHeaders sync.Map
+	limiter := &authRateLimiter{}
+	expectedUser := []byte(username)
+	expectedHash := []byte(passwordHash)
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		header := r.Header.Get("Authorization")
+		if header == "" {
+			unauthorized(w)
+			return
+		}
+		if _, ok := validHeaders.Load(header); ok {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		user, pass, ok := r.BasicAuth()
+		if !ok {
+			unauthorized(w)
+			return
+		}
+		if !limiter.allow(now()) {
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "Demasiados intentos", http.StatusTooManyRequests)
+			return
+		}
+		userOK := subtle.ConstantTimeCompare([]byte(user), expectedUser) == 1
+		passOK := bcrypt.CompareHashAndPassword(expectedHash, []byte(pass)) == nil
+		if !userOK || !passOK {
+			unauthorized(w)
+			return
+		}
+
+		validHeaders.Store(header, struct{}{})
+		next.ServeHTTP(w, r)
+	})
+}
+
+const (
+	// authAttemptsPerSecond y authAttemptBurst acotan las verificaciones bcrypt
+	// de credenciales no cacheadas (token bucket global).
+	authAttemptsPerSecond = 4.0
+	authAttemptBurst      = 4
+)
+
+// authRateLimiter es un token bucket global: evita que un atacante anónimo
+// sature la CPU ejecutando bcrypt con credenciales inválidas en cada request.
+type authRateLimiter struct {
+	mu     sync.Mutex
+	tokens float64
+	last   time.Time
+}
+
+func (l *authRateLimiter) allow(now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.last.IsZero() {
+		l.tokens = authAttemptBurst
+	} else {
+		l.tokens += now.Sub(l.last).Seconds() * authAttemptsPerSecond
+		if l.tokens > authAttemptBurst {
+			l.tokens = authAttemptBurst
+		}
+	}
+	l.last = now
+	if l.tokens < 1 {
+		return false
+	}
+	l.tokens--
+	return true
+}
+
+func unauthorized(w http.ResponseWriter) {
+	w.Header().Set("WWW-Authenticate", `Basic realm="`+authRealm+`"`)
+	http.Error(w, "No autorizado", http.StatusUnauthorized)
+}
+
+// handleHealth responde al healthcheck público sin autenticación.
+func handleHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		jsonError(w, "Método no permitido", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, "ok")
 }
 
 // getLocalIP intenta obtener la IP local real de la red
@@ -148,31 +319,68 @@ func getLocalIP() string {
 	return localAddr.IP.String()
 }
 
-// corsMiddleware agrega headers CORS a todas las respuestas
+// corsMiddleware se conserva como pass-through: la app es de mismo origen y
+// no necesita cabeceras CORS ni un preflight permisivo.
 func corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Range")
-		w.Header().Set("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges")
-
-		if r.Method == "OPTIONS" {
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-
 		next.ServeHTTP(w, r)
 	})
 }
 
+var errInvalidDASHPath = errors.New("ruta inválida")
+
+// resolveDASHPath valida y resuelve una ruta de /processed/ asegurando que
+// quede contenida dentro del directorio processed/.
+func resolveDASHPath(requestPath string) (string, error) {
+	rawPath, err := url.PathUnescape(requestPath)
+	if err != nil {
+		return "", errInvalidDASHPath
+	}
+	if rawPath == "" || strings.ContainsRune(rawPath, '\x00') || strings.Contains(rawPath, "\\") {
+		return "", errInvalidDASHPath
+	}
+	if !strings.HasPrefix(rawPath, "/processed/") {
+		return "", errInvalidDASHPath
+	}
+	for _, segment := range strings.Split(rawPath, "/") {
+		if segment == ".." {
+			return "", errInvalidDASHPath
+		}
+	}
+	cleaned := path.Clean(rawPath)
+	if !strings.HasPrefix(cleaned, "/processed/") {
+		return "", errInvalidDASHPath
+	}
+	rel := strings.TrimPrefix(cleaned, "/processed/")
+	if rel == "" || rel == "." {
+		return "", errInvalidDASHPath
+	}
+
+	baseAbs, err := filepath.Abs("processed")
+	if err != nil {
+		return "", err
+	}
+	target := filepath.Join("processed", filepath.FromSlash(rel))
+	targetAbs, err := filepath.Abs(target)
+	if err != nil {
+		return "", err
+	}
+	if targetAbs == baseAbs || !strings.HasPrefix(targetAbs, baseAbs+string(filepath.Separator)) {
+		return "", errInvalidDASHPath
+	}
+	return target, nil
+}
+
 // handleDASHFiles sirve archivos DASH optimizados con RAM y entregas sin bloqueo
 func handleDASHFiles(w http.ResponseWriter, r *http.Request) {
-	rawPath, _ := url.PathUnescape(r.URL.Path)
-	filePath := "." + rawPath
+	filePath, err := resolveDASHPath(r.URL.Path)
+	if err != nil {
+		http.Error(w, "Ruta inválida", http.StatusBadRequest)
+		return
+	}
 	ext := filepath.Ext(filePath)
 
 	// Headers de optimización de red
-	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 
 	// 1. Intentar servir desde RAM (Máxima velocidad, 0 ms latencia disco).
@@ -229,6 +437,11 @@ func handleDASHFiles(w http.ResponseWriter, r *http.Request) {
 		// segments that are requested many times in quick succession).
 		w.Header().Set("Content-Type", "image/jpeg")
 		w.Header().Set("Cache-Control", "public, max-age=86400, immutable")
+	}
+
+	if info, statErr := os.Stat(filePath); statErr != nil || info.IsDir() {
+		http.Error(w, "Archivo no encontrado", http.StatusNotFound)
+		return
 	}
 
 	// Usar http.ServeFile para activar 'sendfile' en el fallback
@@ -320,6 +533,11 @@ func handleListVideos(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(videos)
 }
 
+func isAllowedVideoExtension(fileName string) bool {
+	_, ok := allowedVideoExtensions[strings.ToLower(filepath.Ext(fileName))]
+	return ok
+}
+
 // handleUploadVideo maneja la subida de videos
 func handleUploadVideo(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -327,12 +545,34 @@ func handleUploadVideo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Limitar a 2GB
-	r.ParseMultipartForm(2 << 30)
+	rc := http.NewResponseController(w)
+	deadline := time.Now().Add(uploadTimeout)
+	_ = rc.SetReadDeadline(deadline)
+	_ = rc.SetWriteDeadline(deadline)
+	defer func() {
+		_ = rc.SetReadDeadline(time.Time{})
+		_ = rc.SetWriteDeadline(time.Time{})
+	}()
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
+	if err := r.ParseMultipartForm(maxUploadMemory); err != nil {
+		log.Printf("Upload rechazado: error leyendo formulario: %v", err)
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			jsonError(w, "El archivo excede el tamaño máximo permitido", http.StatusRequestEntityTooLarge)
+			return
+		}
+		jsonError(w, "Error al leer el archivo", http.StatusBadRequest)
+		return
+	}
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
+	}
 
 	file, header, err := r.FormFile("video")
 	if err != nil {
-		jsonError(w, "Error al leer el archivo: "+err.Error(), http.StatusBadRequest)
+		log.Printf("Upload rechazado: error leyendo archivo: %v", err)
+		jsonError(w, "Error al leer el archivo", http.StatusBadRequest)
 		return
 	}
 	defer file.Close()
@@ -342,27 +582,61 @@ func handleUploadVideo(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, "Nombre de archivo inválido", http.StatusBadRequest)
 		return
 	}
+	if !isAllowedVideoExtension(fileName) {
+		log.Printf("Upload rechazado: extensión no permitida (%q)", fileName)
+		jsonError(w, "Extensión de archivo no permitida", http.StatusBadRequest)
+		return
+	}
 
-	// Guardar archivo
-	dstPath := filepath.Join("Videos", fileName)
-	dst, err := os.Create(dstPath)
-	if err != nil {
+	if err := os.MkdirAll("Videos", 0o755); err != nil {
+		log.Printf("Upload rechazado: no se pudo preparar carpeta Videos: %v", err)
 		jsonError(w, "Error al guardar el archivo", http.StatusInternalServerError)
 		return
 	}
-	defer dst.Close()
+	tmp, err := os.CreateTemp("Videos", ".upload-*")
+	if err != nil {
+		log.Printf("Upload rechazado: no se pudo crear archivo temporal: %v", err)
+		jsonError(w, "Error al guardar el archivo", http.StatusInternalServerError)
+		return
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
 
-	if _, err := io.Copy(dst, file); err != nil {
+	if _, err := io.Copy(tmp, file); err != nil {
+		log.Printf("Upload rechazado: error copiando archivo: %v", err)
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			jsonError(w, "El archivo excede el tamaño máximo permitido", http.StatusRequestEntityTooLarge)
+			return
+		}
 		jsonError(w, "Error al copiar el archivo", http.StatusInternalServerError)
 		return
 	}
-	dst.Close()
-
-	if err := processor.HasVideoStream(dstPath); err != nil {
-		os.Remove(dstPath)
-		jsonError(w, "El archivo no contiene un video válido o FFmpeg no puede leerlo: "+err.Error(), http.StatusBadRequest)
+	if err := tmp.Close(); err != nil {
+		log.Printf("Upload rechazado: error cerrando archivo: %v", err)
+		jsonError(w, "Error al guardar el archivo", http.StatusInternalServerError)
 		return
 	}
+
+	if err := processor.HasVideoStream(tmpPath); err != nil {
+		log.Printf("Upload rechazado: archivo sin video válido (%q): %v", fileName, err)
+		jsonError(w, "El archivo no contiene un video válido", http.StatusBadRequest)
+		return
+	}
+
+	dstPath := filepath.Join("Videos", fileName)
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		log.Printf("Upload rechazado: no se pudo guardar %q: %v", dstPath, err)
+		jsonError(w, "Error al guardar el archivo", http.StatusInternalServerError)
+		return
+	}
+	cleanup = false
 
 	fmt.Printf("📤 Video subido: %s (%d MB)\n", fileName, header.Size/(1024*1024))
 
@@ -372,7 +646,10 @@ func handleUploadVideo(w http.ResponseWriter, r *http.Request) {
 		name := strings.TrimSuffix(fileName, filepath.Ext(fileName))
 		outputDir := filepath.Join("processed", sanitizeName(name))
 		jobID := fmt.Sprintf("job_%d", time.Now().UnixNano())
-		queue.Enqueue(jobID, dstPath, outputDir, fileName)
+		if _, err := queue.Enqueue(jobID, dstPath, outputDir, fileName); err != nil {
+			writeEnqueueError(w, err)
+			return
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -413,7 +690,11 @@ func handleProcessVideo(w http.ResponseWriter, r *http.Request) {
 	outputDir := filepath.Join("processed", sanitizeName(name))
 	jobID := fmt.Sprintf("job_%d", time.Now().UnixNano())
 
-	job := queue.Enqueue(jobID, inputPath, outputDir, req.FileName)
+	job, err := queue.Enqueue(jobID, inputPath, outputDir, req.FileName)
+	if err != nil {
+		writeEnqueueError(w, err)
+		return
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
@@ -455,7 +736,10 @@ func handleProcessAllVideos(w http.ResponseWriter, r *http.Request) {
 		// Solo procesar si no existe el manifiesto
 		if _, err := os.Stat(manifestPath); os.IsNotExist(err) {
 			jobID := fmt.Sprintf("job_%d", time.Now().UnixNano())
-			queue.Enqueue(jobID, inputPath, outputDir, file.Name())
+			if _, err := queue.Enqueue(jobID, inputPath, outputDir, file.Name()); err != nil {
+				writeEnqueueError(w, err)
+				return
+			}
 			queued = append(queued, file.Name())
 		}
 	}
@@ -526,6 +810,19 @@ func detectManifestCodec(manifestPath string) string {
 		return "h264"
 	default:
 		return ""
+	}
+}
+
+// writeEnqueueError traduce los errores de la cola a respuestas HTTP.
+func writeEnqueueError(w http.ResponseWriter, err error) {
+	log.Printf("Error al encolar trabajo: %v", err)
+	switch {
+	case errors.Is(err, processor.ErrDuplicateJobID):
+		jsonError(w, "Ya existe un trabajo con ese ID", http.StatusConflict)
+	case errors.Is(err, processor.ErrQueueClosed):
+		jsonError(w, "No se pudo encolar el trabajo", http.StatusServiceUnavailable)
+	default:
+		jsonError(w, "No se pudo encolar el trabajo", http.StatusInternalServerError)
 	}
 }
 
@@ -606,7 +903,8 @@ func handleDeleteVideo(w http.ResponseWriter, r *http.Request) {
 	// Eliminar video original
 	videoPath := filepath.Join("Videos", req.FileName)
 	if err := os.Remove(videoPath); err != nil {
-		jsonError(w, "Error al eliminar el video: "+err.Error(), http.StatusInternalServerError)
+		log.Printf("Error al eliminar el video %q: %v", req.FileName, err)
+		jsonError(w, "Error al eliminar el video", http.StatusInternalServerError)
 		return
 	}
 
@@ -626,9 +924,9 @@ func handleDeleteVideo(w http.ResponseWriter, r *http.Request) {
 func handleStats(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"cache_count":  segCache.Len(),
-		"cache_bytes":  segCache.Bytes(),
-		"cache_cap":    cacheMaxTotalBytes,
-		"status":       "online",
+		"cache_count": segCache.Len(),
+		"cache_bytes": segCache.Bytes(),
+		"cache_cap":   cacheMaxTotalBytes,
+		"status":      "online",
 	})
 }
