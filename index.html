@@ -8,16 +8,55 @@
     <meta name="description"
         content="Plataforma de streaming de video ultrarrápida con bitrate adaptativo DASH. Reproduce videos con fluidez incluso con conexiones lentas.">
 
-    <!-- Google Fonts -->
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <!-- Fuente Inter self-hosted (pesos 300-700, subset latin) -->
+    <style>
+        @font-face {
+            font-family: 'Inter';
+            font-style: normal;
+            font-weight: 300;
+            font-display: swap;
+            src: url('assets/fonts/inter-latin-300-normal.woff2') format('woff2');
+            unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+        }
+        @font-face {
+            font-family: 'Inter';
+            font-style: normal;
+            font-weight: 400;
+            font-display: swap;
+            src: url('assets/fonts/inter-latin-400-normal.woff2') format('woff2');
+            unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+        }
+        @font-face {
+            font-family: 'Inter';
+            font-style: normal;
+            font-weight: 500;
+            font-display: swap;
+            src: url('assets/fonts/inter-latin-500-normal.woff2') format('woff2');
+            unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+        }
+        @font-face {
+            font-family: 'Inter';
+            font-style: normal;
+            font-weight: 600;
+            font-display: swap;
+            src: url('assets/fonts/inter-latin-600-normal.woff2') format('woff2');
+            unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+        }
+        @font-face {
+            font-family: 'Inter';
+            font-style: normal;
+            font-weight: 700;
+            font-display: swap;
+            src: url('assets/fonts/inter-latin-700-normal.woff2') format('woff2');
+            unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+        }
+    </style>
 
-    <!-- Icons -->
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.7.2/css/all.min.css">
+    <!-- Iconos (Font Awesome self-hosted) -->
+    <link rel="stylesheet" href="assets/fontawesome/css/all.min.css">
 
-    <!-- Shaka Player -->
-    <script src="https://cdn.jsdelivr.net/npm/shaka-player@5.1.7/dist/shaka-player.compiled.js"></script>
+    <!-- Shaka Player (self-hosted) -->
+    <script src="assets/shaka-player.compiled.js"></script>
 
     <style>
         :root {
@@ -1411,8 +1450,6 @@
                         baseDelay: 1000,
                         backoffFactor: 2,
                     },
-                    smallGapLimit: 0.3,
-                    jumpLargeGaps: true,
                     gapDetectionThreshold: 0.3,
                 },
                 manifest: {
@@ -1423,8 +1460,6 @@
                     },
                     dash: {
                         ignoreMinBufferTime: true,        // Arranque rápido
-                        autoCorrectAudioTimestamp: true,
-                        useLowerBitrateSwitching: true,   // Crucial para no trabarse al inicio
                     },
                 },
                 abr: {
@@ -1446,34 +1481,57 @@
         async function loadPlaylist() {
             try {
                 const response = await fetch('/api/videos');
-                videoList = await response.json();
+                const data = await response.json();
+                videoList = Array.isArray(data) ? data : [];
 
-                if (!videoList || videoList.length === 0) {
-                    playlistItems.innerHTML = `
-                        <div style="padding: 40px 20px; text-align: center; color: var(--text-muted);">
-                            <i class="fas fa-video-slash" style="font-size: 24px; margin-bottom: 10px; display: block;"></i>
-                            <p>No hay videos. Sube uno para comenzar.</p>
-                        </div>`;
-                    videoCount.textContent = '0';
+                renderPlaylist();
+
+                if (videoList.length === 0) {
+                    currentVideoIndex = -1;
                     return;
                 }
 
-                playlistItems.innerHTML = '';
-                videoList.forEach((video, index) => {
-                    const item = createPlaylistItem(video, index);
-                    playlistItems.appendChild(item);
-                });
-
-                videoCount.textContent = videoList.length;
-
                 // Auto-cargar el primer video
-                if (videoList.length > 0) {
-                    selectVideo(0);
-                }
+                selectVideo(0);
             } catch (e) {
                 console.error('Error cargando playlist:', e);
                 showToast('Error cargando la biblioteca de videos', 'error');
             }
+        }
+
+        function renderEmptyPlaylist() {
+            const empty = document.createElement('div');
+            empty.style.cssText = 'padding: 40px 20px; text-align: center; color: var(--text-muted);';
+            const icon = document.createElement('i');
+            icon.className = 'fas fa-video-slash';
+            icon.style.cssText = 'font-size: 24px; margin-bottom: 10px; display: block;';
+            const text = document.createElement('p');
+            text.textContent = 'No hay videos. Sube uno para comenzar.';
+            empty.appendChild(icon);
+            empty.appendChild(text);
+            return empty;
+        }
+
+        function updateActivePlaylistItem() {
+            playlistItems.querySelectorAll('.playlist-item').forEach((el, i) => {
+                el.classList.toggle('active', i === currentVideoIndex);
+            });
+        }
+
+        function renderPlaylist() {
+            playlistItems.innerHTML = '';
+
+            if (!videoList || videoList.length === 0) {
+                playlistItems.appendChild(renderEmptyPlaylist());
+                videoCount.textContent = '0';
+                return;
+            }
+
+            videoList.forEach((video, index) => {
+                playlistItems.appendChild(createPlaylistItem(video, index));
+            });
+            videoCount.textContent = videoList.length;
+            updateActivePlaylistItem();
         }
 
         function createPlaylistItem(video, index) {
@@ -1491,16 +1549,26 @@
                 : [formatFileSize(video.size), resolution].filter(Boolean);
             const meta = metaParts.join(' · ');
 
-            // --- Info section ---
+            // --- Info section (DOM API: los datos del video nunca se parsean como HTML) ---
             const infoDiv = document.createElement('div');
             infoDiv.className = 'playlist-item-info';
-            infoDiv.innerHTML = `
-                <div class="playlist-item-name">${(video.name || '').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</div>
-                <div class="playlist-item-meta">
-                    <span class="tag ${tagClass}">${tagText}</span>
-                    ${meta}
-                </div>
-            `;
+
+            const nameDiv = document.createElement('div');
+            nameDiv.className = 'playlist-item-name';
+            nameDiv.textContent = video.name || '';
+
+            const metaDiv = document.createElement('div');
+            metaDiv.className = 'playlist-item-meta';
+            const tagSpan = document.createElement('span');
+            tagSpan.className = `tag ${tagClass}`;
+            tagSpan.textContent = tagText;
+            metaDiv.appendChild(tagSpan);
+            if (meta) {
+                metaDiv.appendChild(document.createTextNode(meta));
+            }
+
+            infoDiv.appendChild(nameDiv);
+            infoDiv.appendChild(metaDiv);
 
             // --- Icon section ---
             const iconDiv = document.createElement('div');
@@ -1549,9 +1617,7 @@
             const video = videoList[index];
 
             // Update playlist UI
-            document.querySelectorAll('.playlist-item').forEach((el, i) => {
-                el.classList.toggle('active', i === index);
-            });
+            updateActivePlaylistItem();
 
             // Update now playing
             nowPlayingTitle.textContent = video.name;
@@ -2086,24 +2152,29 @@
                     showToast(result.error, 'error');
                     return;
                 }
-                videoList.splice(index, 1);
-                document.querySelectorAll('.playlist-item')[index]?.remove();
-                videoCount.textContent = videoList.length;
-                if (index === currentVideoIndex) {
+                // Resolver el índice contra el estado actual: el índice capturado
+                // en el closure quedó obsoleto tras borrados anteriores.
+                let currentIndex = videoList.findIndex(video => video.file_name === fileName);
+                if (currentIndex === -1) currentIndex = index;
+                if (currentIndex < 0 || currentIndex >= videoList.length) {
+                    await loadPlaylist();
+                    return;
+                }
+
+                const deletingCurrent = currentIndex === currentVideoIndex;
+                videoList.splice(currentIndex, 1);
+
+                if (deletingCurrent) {
                     stop();
                     try { shakaPlayer.unload(); } catch (_) {}
                     nowPlayingTitle.textContent = 'Ninguno';
                     currentVideoIndex = -1;
-                } else if (index < currentVideoIndex) {
+                } else if (currentIndex < currentVideoIndex) {
                     currentVideoIndex--;
                 }
-                if (videoList.length === 0) {
-                    playlistItems.innerHTML = `
-                        <div style="padding: 40px 20px; text-align: center; color: var(--text-muted);">
-                            <i class="fas fa-video-slash" style="font-size: 24px; margin-bottom: 10px; display: block;"></i>
-                            <p>No hay videos. Sube uno para comenzar.</p>
-                        </div>`;
-                }
+
+                // Reconstruir la lista para que cada ítem reciba índices nuevos.
+                renderPlaylist();
                 showToast(`🗑️ ${result.message}`, 'success');
             } catch (e) {
                 showToast('Error al eliminar video', 'error');
@@ -2185,7 +2256,12 @@
             toast.className = `toast ${type}`;
 
             const icons = { success: 'check-circle', error: 'circle-exclamation', info: 'circle-info' };
-            toast.innerHTML = `<i class="fas fa-${icons[type] || icons.info}"></i> ${message}`;
+            const icon = document.createElement('i');
+            icon.className = `fas fa-${icons[type] || icons.info}`;
+            const text = document.createElement('span');
+            text.textContent = message;
+            toast.appendChild(icon);
+            toast.appendChild(text);
             container.appendChild(toast);
 
             setTimeout(() => {
