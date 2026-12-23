@@ -93,3 +93,143 @@ func TestSegmentCache_ConcurrentNoRace(t *testing.T) {
 		t.Error("expected non-zero cache bytes after concurrent puts")
 	}
 }
+
+// sameShardKeys returns n distinct keys that all hash to the same shard.
+// The cache has 16 shards, so collisions are found quickly and
+// deterministically for the given cache instance.
+func sameShardKeys(c *SegmentCache, n int) []string {
+	perShard := make(map[*shard][]string)
+	for i := 0; i < 100000; i++ {
+		key := fmt.Sprintf("shard-key-%d", i)
+		s := c.shardFor(key)
+		if len(perShard[s]) == 0 {
+			perShard[s] = make([]string, 0, n)
+		}
+		perShard[s] = append(perShard[s], key)
+		if len(perShard[s]) >= n {
+			return perShard[s][:n]
+		}
+	}
+	panic("could not find enough keys in one shard")
+}
+
+func TestSegmentCache_PutCopiesCallerSlice(t *testing.T) {
+	c := NewSegmentCache(1024, 4096)
+	input := []byte("original-data")
+	c.Put("k", input)
+
+	copy(input, []byte("MUTATED-DATA!"))
+
+	got, ok := c.Get("k")
+	if !ok {
+		t.Fatal("expected cache hit")
+	}
+	if !bytes.Equal(got, []byte("original-data")) {
+		t.Errorf("cache was corrupted by caller mutation: got %q, want %q", got, "original-data")
+	}
+}
+
+func TestSegmentCache_GetReturnsIsolatedCopy(t *testing.T) {
+	c := NewSegmentCache(1024, 4096)
+	c.Put("k", []byte("original-data"))
+
+	first, ok := c.Get("k")
+	if !ok {
+		t.Fatal("expected cache hit")
+	}
+	first[0] = 'X'
+
+	second, ok := c.Get("k")
+	if !ok {
+		t.Fatal("expected cache hit")
+	}
+	if !bytes.Equal(second, []byte("original-data")) {
+		t.Errorf("mutating returned slice corrupted cache: got %q, want %q", second, "original-data")
+	}
+}
+
+func TestSegmentCache_UpdateRespectsCapacity(t *testing.T) {
+	const entrySize = 64
+	const totalCap = int64(numShards * entrySize)
+	c := NewSegmentCache(entrySize, totalCap)
+	keys := sameShardKeys(c, 2)
+	s := c.shardFor(keys[0])
+
+	c.Put(keys[0], make([]byte, 32))
+	c.Put(keys[1], make([]byte, 32)) // shard is now at its cap (64)
+
+	// Updating keys[0] to a larger value must evict keys[1] instead of
+	// overflowing the shard's capacity.
+	c.Put(keys[0], make([]byte, 60))
+
+	s.mu.Lock()
+	shardBytes := s.bytes
+	shardLen := s.lru.Len()
+	s.mu.Unlock()
+	if shardBytes > c.maxPerShard {
+		t.Errorf("shard exceeded capacity on update: got %d, want <= %d", shardBytes, c.maxPerShard)
+	}
+	if shardLen != 1 {
+		t.Errorf("expected 1 entry after eviction, got %d", shardLen)
+	}
+	if got := c.Bytes(); got > totalCap {
+		t.Errorf("cache exceeded total cap after update: got %d, want <= %d", got, totalCap)
+	}
+
+	updated, ok := c.Get(keys[0])
+	if !ok {
+		t.Fatal("updated key should remain cached")
+	}
+	if len(updated) != 60 {
+		t.Errorf("updated key size: got %d, want 60", len(updated))
+	}
+	if _, ok := c.Get(keys[1]); ok {
+		t.Error("LRU entry should have been evicted when updated entry grew")
+	}
+}
+
+func TestSegmentCache_UpdateOversizedKeepsPreviousValue(t *testing.T) {
+	c := NewSegmentCache(10, int64(numShards*100))
+	c.Put("k", []byte("old"))
+	c.Put("k", make([]byte, 11)) // larger than maxEntry: must be rejected
+
+	got, ok := c.Get("k")
+	if !ok {
+		t.Fatal("previous value should remain cached")
+	}
+	if !bytes.Equal(got, []byte("old")) {
+		t.Errorf("got %q, want %q", got, "old")
+	}
+}
+
+func TestSegmentCache_EvictionUnderPressure(t *testing.T) {
+	const entrySize = 32
+	const totalCap = int64(numShards * entrySize)
+	c := NewSegmentCache(entrySize, totalCap)
+	keys := sameShardKeys(c, 3)
+
+	for i, key := range keys {
+		c.Put(key, bytes.Repeat([]byte{byte('a' + i)}, entrySize))
+	}
+	if got := c.Bytes(); got > totalCap {
+		t.Fatalf("cache exceeded total cap under pressure: got %d, want <= %d", got, totalCap)
+	}
+	if _, ok := c.Get(keys[2]); !ok {
+		t.Error("most recently inserted entry should be cached")
+	}
+	if _, ok := c.Get(keys[0]); ok {
+		t.Error("oldest entry should have been evicted")
+	}
+
+	// Pressure across all shards must never exceed maxTotal.
+	c2 := NewSegmentCache(entrySize, totalCap)
+	for i := 0; i < 500; i++ {
+		c2.Put(fmt.Sprintf("pressure-%d", i), bytes.Repeat([]byte{'x'}, entrySize))
+	}
+	if got := c2.Bytes(); got > totalCap {
+		t.Errorf("cache exceeded total cap after many puts: got %d, want <= %d", got, totalCap)
+	}
+	if c2.Len() == 0 {
+		t.Error("expected some entries to remain after eviction")
+	}
+}

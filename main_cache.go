@@ -62,30 +62,44 @@ func (c *SegmentCache) Get(key string) ([]byte, bool) {
 	e := el.Value.(*cacheEntry)
 	e.lastAccess = time.Now()
 	s.lru.MoveToFront(el)
-	return e.data, true
+	// Return a copy so callers cannot mutate bytes owned by the cache.
+	out := make([]byte, len(e.data))
+	copy(out, e.data)
+	return out, true
 }
 
 func (c *SegmentCache) Put(key string, data []byte) {
 	size := len(data)
-	if size > c.maxEntry {
+	if size > c.maxEntry || int64(size) > c.maxPerShard {
 		return
 	}
+	// Copy the input so later mutations by the caller cannot corrupt the cache.
+	stored := make([]byte, size)
+	copy(stored, data)
+
 	s := c.shardFor(key)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if el, ok := s.entries[key]; ok {
+	var el *list.Element
+	if existing, ok := s.entries[key]; ok {
+		el = existing
 		e := el.Value.(*cacheEntry)
 		s.bytes -= int64(e.size)
-		e.data = data
+		e.data = stored
 		e.size = size
 		e.lastAccess = time.Now()
 		s.bytes += int64(size)
 		s.lru.MoveToFront(el)
-		return
+	} else {
+		e := &cacheEntry{key: key, data: stored, size: size, lastAccess: time.Now()}
+		el = s.lru.PushFront(e)
+		s.entries[key] = el
+		s.bytes += int64(size)
 	}
 
-	for s.bytes+int64(size) > c.maxPerShard && s.lru.Len() > 0 {
+	// Enforce the shard budget on both insert and update paths.
+	for s.bytes > c.maxPerShard && s.lru.Len() > 0 {
 		oldest := s.lru.Back()
 		if oldest == nil {
 			break
@@ -95,11 +109,6 @@ func (c *SegmentCache) Put(key string, data []byte) {
 		delete(s.entries, e.key)
 		s.bytes -= int64(e.size)
 	}
-
-	e := &cacheEntry{key: key, data: data, size: size, lastAccess: time.Now()}
-	el := s.lru.PushFront(e)
-	s.entries[key] = el
-	s.bytes += int64(size)
 }
 
 func (c *SegmentCache) Delete(key string) {
