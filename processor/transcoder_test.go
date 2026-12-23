@@ -1,12 +1,37 @@
 package processor
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
+
+// generateTestInput creates a 5-second 320x240 30fps synthetic source with
+// ffmpeg's lavfi testsrc (no fixture file needed). The encoder settings match
+// the production defaults (libx264, yuv420p) so the HLS remux pass has a valid
+// H.264 stream to wrap.
+func generateTestInput(t *testing.T, inputPath string) {
+	t.Helper()
+	genArgs := []string{
+		"-y",
+		"-f", "lavfi",
+		"-i", "testsrc=duration=5:size=320x240:rate=30",
+		"-c:v", "libx264",
+		"-pix_fmt", "yuv420p",
+		"-preset", "ultrafast",
+		inputPath,
+	}
+	genCmd := exec.Command("ffmpeg", genArgs...)
+	genCmd.Stderr = os.Stderr
+	if err := genCmd.Run(); err != nil {
+		t.Fatalf("generate test input: %v", err)
+	}
+}
 
 // TestTranscodeVideoProducesHLSManifest is the first end-to-end test for
 // the transcoder. It generates a 5-second synthetic source with ffmpeg's
@@ -22,24 +47,7 @@ func TestTranscodeVideoProducesHLSManifest(t *testing.T) {
 	dir := t.TempDir()
 	inputPath := filepath.Join(dir, "testsrc.mp4")
 	outputDir := filepath.Join(dir, "out")
-
-	// Generate a 5-second 320x240 30fps test pattern. The encoder settings
-	// match the production defaults (libx264, yuv420p) so the HLS remux
-	// pass has a valid H.264 stream to wrap.
-	genArgs := []string{
-		"-y",
-		"-f", "lavfi",
-		"-i", "testsrc=duration=5:size=320x240:rate=30",
-		"-c:v", "libx264",
-		"-pix_fmt", "yuv420p",
-		"-preset", "ultrafast",
-		inputPath,
-	}
-	genCmd := exec.Command("ffmpeg", genArgs...)
-	genCmd.Stderr = os.Stderr
-	if err := genCmd.Run(); err != nil {
-		t.Fatalf("generate test input: %v", err)
-	}
+	generateTestInput(t, inputPath)
 
 	// Run the production transcoder (DASH + HLS + thumbnail passes).
 	result, err := TranscodeVideo(inputPath, outputDir)
@@ -121,6 +129,88 @@ func TestTranscodeVideoProducesHLSManifest(t *testing.T) {
 	}
 }
 
+// TestTranscodeVideoRelativeOutputDir reproduces finding #28: FFmpeg's HLS
+// remux fails when outputDir is relative because the demuxer/muxer duplicates
+// the relative directory inside the manifest. TranscodeVideo must resolve both
+// input and output paths to absolute paths before invoking FFmpeg.
+func TestTranscodeVideoRelativeOutputDir(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not in PATH; skipping integration test")
+	}
+
+	base := t.TempDir()
+	t.Chdir(base)
+
+	inputPath := "relative-input.mp4"
+	generateTestInput(t, inputPath)
+	outputDir := filepath.Join("transcoded", "relative-out")
+
+	result, err := TranscodeVideo(inputPath, outputDir)
+	if err != nil {
+		t.Fatalf("TranscodeVideo with relative outputDir: %v", err)
+	}
+
+	absOutputDir, err := filepath.Abs(outputDir)
+	if err != nil {
+		t.Fatalf("filepath.Abs(%q): %v", outputDir, err)
+	}
+
+	hlsManifest := filepath.Join(absOutputDir, "master.m3u8")
+	if _, err := os.Stat(hlsManifest); err != nil {
+		t.Errorf("HLS master.m3u8 missing with relative outputDir: %v", err)
+	}
+	tsEntries, err := filepath.Glob(filepath.Join(absOutputDir, "seg-*.ts"))
+	if err != nil {
+		t.Fatalf("glob seg-*.ts: %v", err)
+	}
+	if len(tsEntries) == 0 {
+		t.Error("no seg-*.ts segments produced with relative outputDir; HLS remux lost the encode")
+	}
+	if result.HLSManifest != hlsManifest {
+		t.Errorf("TranscodeResult.HLSManifest = %q, want %q", result.HLSManifest, hlsManifest)
+	}
+}
+
+// TestTranscodeThreadCountIsBounded guards finding #9: FFmpeg must not be
+// invoked with -threads 0 (unbounded); the worker count is capped.
+func TestTranscodeThreadCountIsBounded(t *testing.T) {
+	got := transcodeThreadCount()
+	if got < 1 || got > maxTranscodeThreads {
+		t.Fatalf("transcodeThreadCount() = %d, want in [1, %d]", got, maxTranscodeThreads)
+	}
+}
+
+// TestTranscodeVideoContextCancelsHungFFmpeg guards finding #8: FFmpeg passes
+// run through exec.CommandContext, so an expired context kills a hung process
+// instead of blocking the worker (and Close) forever.
+func TestTranscodeVideoContextCancelsHungFFmpeg(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake ffmpeg shell script requires a POSIX shell")
+	}
+
+	binDir := t.TempDir()
+	fakeFFmpeg := filepath.Join(binDir, "ffmpeg")
+	// Answer encoder probes so the pipeline reaches the DASH pass, then hang.
+	// exec replaces the shell so CommandContext's kill terminates sleep itself.
+	script := "#!/bin/sh\ncase \" $* \" in\n  *\" -encoders \"*) echo \"libx264\"; exit 0 ;;\n  *\" -version \"*) echo \"ffmpeg version fake\"; exit 0 ;;\nesac\nexec sleep 30\n"
+	if err := os.WriteFile(fakeFFmpeg, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake ffmpeg: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, err := transcodeVideoContext(ctx, "missing-input.mp4", filepath.Join(t.TempDir(), "out"))
+	if err == nil {
+		t.Fatal("transcodeVideoContext succeeded despite hung ffmpeg")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("transcodeVideoContext took %s after context deadline; ffmpeg was not killed", elapsed)
+	}
+}
+
 // TestGenerateThumbnailsVTT is a fast unit test for the pure-Go VTT
 // generator. It covers the math + clock formatting without spinning up
 // ffmpeg, so it runs in microseconds and stays green even in ffmpeg-less CI.
@@ -197,5 +287,58 @@ func TestFormatVTTTimestamp(t *testing.T) {
 		if got := formatVTTTimestamp(tc.sec); got != tc.want {
 			t.Errorf("formatVTTTimestamp(%v) = %q, want %q", tc.sec, got, tc.want)
 		}
+	}
+}
+
+// TestTranscodeVideoThumbnailsLimitedRange pins the ffmpeg 8 thumbnail-pass
+// regression: ordinary uploads are limited-range (tv) yuv420p, which
+// ffmpeg 8's mjpeg encoder rejects unless the filter chain converts to full
+// range. Before the fix TranscodeVideo failed with "error en pass thumbnails:
+// exit status 234" and the whole job reported failed.
+func TestTranscodeVideoThumbnailsLimitedRange(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not available in PATH")
+	}
+	dir := t.TempDir()
+	inputPath := filepath.Join(dir, "tv-range.mp4")
+	genArgs := []string{
+		"-y",
+		"-f", "lavfi",
+		"-i", "testsrc=duration=6:size=640x360:rate=24",
+		"-c:v", "libx264",
+		"-pix_fmt", "yuv420p",
+		"-color_range", "tv",
+		"-preset", "ultrafast",
+		inputPath,
+	}
+	genCmd := exec.Command("ffmpeg", genArgs...)
+	genCmd.Stderr = os.Stderr
+	if err := genCmd.Run(); err != nil {
+		t.Fatalf("generate limited-range input: %v", err)
+	}
+
+	outputDir := filepath.Join(dir, "out")
+	result, err := TranscodeVideo(inputPath, outputDir)
+	if err != nil {
+		t.Fatalf("TranscodeVideo with limited-range input: %v", err)
+	}
+	if result == nil {
+		t.Fatal("TranscodeVideo returned nil result")
+	}
+
+	sprite := filepath.Join(outputDir, "thumbnails.jpg")
+	info, err := os.Stat(sprite)
+	if err != nil {
+		t.Fatalf("thumbnails.jpg missing: %v", err)
+	}
+	if info.Size() == 0 {
+		t.Error("thumbnails.jpg is empty")
+	}
+	vtt, err := os.ReadFile(filepath.Join(outputDir, "thumbnails.vtt"))
+	if err != nil {
+		t.Fatalf("thumbnails.vtt missing: %v", err)
+	}
+	if !strings.HasPrefix(string(vtt), "WEBVTT") {
+		t.Error("thumbnails.vtt missing WEBVTT header")
 	}
 }

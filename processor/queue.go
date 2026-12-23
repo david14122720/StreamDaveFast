@@ -1,6 +1,8 @@
 package processor
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -18,6 +20,13 @@ const (
 	StatusFailed     JobStatus = "failed"
 )
 
+var (
+	// ErrQueueClosed se devuelve cuando se intenta encolar después de Close.
+	ErrQueueClosed = errors.New("queue is closed")
+	// ErrDuplicateJobID se devuelve cuando ya existe un trabajo con el mismo ID.
+	ErrDuplicateJobID = errors.New("duplicate job id")
+)
+
 // Job representa un trabajo de transcodificación en la cola
 type Job struct {
 	ID         string           `json:"id"`
@@ -33,19 +42,41 @@ type Job struct {
 	FinishedAt *time.Time       `json:"finished_at,omitempty"`
 }
 
+type transcodeFunc func(ctx context.Context, inputPath, outputDir string) (*TranscodeResult, error)
+
 // Queue gestiona los trabajos de transcodificación en segundo plano
 type Queue struct {
 	jobs    map[string]*Job
 	pending chan *Job
 	mu      sync.RWMutex
 	wg      sync.WaitGroup
+
+	// sendMu serializa Enqueue y el cierre de pending para que nunca se
+	// envíe a un canal ya cerrado.
+	sendMu    sync.Mutex
+	closeOnce sync.Once
+	closed    bool
+	ctx       context.Context
+	cancel    context.CancelFunc
+	transcode transcodeFunc
 }
 
 // NewQueue crea una nueva cola de procesamiento
 func NewQueue(workers int) *Queue {
+	return newQueue(workers, transcodeJob)
+}
+
+func newQueue(workers int, transcode transcodeFunc) *Queue {
+	ctx, cancel := context.WithCancel(context.Background())
+	if transcode == nil {
+		transcode = transcodeJob
+	}
 	q := &Queue{
-		jobs:    make(map[string]*Job),
-		pending: make(chan *Job, 100), // Buffer de 100 trabajos
+		jobs:      make(map[string]*Job),
+		pending:   make(chan *Job, 100), // Buffer de 100 trabajos
+		ctx:       ctx,
+		cancel:    cancel,
+		transcode: transcode,
 	}
 
 	// Iniciar workers
@@ -57,8 +88,9 @@ func NewQueue(workers int) *Queue {
 	return q
 }
 
-// Enqueue añade un nuevo trabajo a la cola
-func (q *Queue) Enqueue(id, inputPath, outputDir, videoName string) *Job {
+// Enqueue añade un nuevo trabajo a la cola. Rechaza IDs duplicados y
+// encolados posteriores a Close sin entrar en pánico.
+func (q *Queue) Enqueue(id, inputPath, outputDir, videoName string) (*Job, error) {
 	job := &Job{
 		ID:        id,
 		InputPath: inputPath,
@@ -69,13 +101,24 @@ func (q *Queue) Enqueue(id, inputPath, outputDir, videoName string) *Job {
 		CreatedAt: time.Now(),
 	}
 
+	q.sendMu.Lock()
+	defer q.sendMu.Unlock()
+
 	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return nil, ErrQueueClosed
+	}
+	if _, exists := q.jobs[id]; exists {
+		q.mu.Unlock()
+		return nil, ErrDuplicateJobID
+	}
 	q.jobs[id] = job
 	q.mu.Unlock()
 
 	q.pending <- job
 	fmt.Printf("📋 Trabajo encolado: %s (%s)\n", videoName, id)
-	return job
+	return job, nil
 }
 
 // GetJob obtiene el estado de un trabajo
@@ -110,7 +153,7 @@ func (q *Queue) worker(id int) {
 		q.mu.Unlock()
 
 		// Ejecutar transcodificación
-		result, err := TranscodeVideo(job.InputPath, job.OutputDir)
+		result, err := q.transcode(q.ctx, job.InputPath, job.OutputDir)
 
 		q.mu.Lock()
 		finishedAt := time.Now()
@@ -145,8 +188,24 @@ func (q *Queue) worker(id int) {
 	}
 }
 
-// Close cierra la cola y espera a que los workers terminen
+// Close cierra la cola, cancela el trabajo en curso y espera a que los
+// workers terminen. Es seguro llamarlo más de una vez.
 func (q *Queue) Close() {
-	close(q.pending)
-	q.wg.Wait()
+	q.closeOnce.Do(func() {
+		q.mu.Lock()
+		q.closed = true
+		q.mu.Unlock()
+
+		// Cancelar primero para desbloquear cualquier FFmpeg en vuelo.
+		q.cancel()
+
+		// Serializar con Enqueue antes de cerrar pending: un Enqueue que ya
+		// pasó el chequeo de closed termina su envío, y los siguientes
+		// reciben ErrQueueClosed.
+		q.sendMu.Lock()
+		close(q.pending)
+		q.sendMu.Unlock()
+
+		q.wg.Wait()
+	})
 }

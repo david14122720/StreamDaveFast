@@ -1,10 +1,12 @@
 package processor
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -385,8 +387,61 @@ func appendCodecOptions(args []string, streamIndex int, profile QualityProfile, 
 	return args
 }
 
-// TranscodeVideo procesa un video a DASH con múltiples calidades
+// defaultTranscodeTimeout acota una llamada completa a TranscodeVideo para que
+// un proceso FFmpeg colgado no bloquee un worker para siempre.
+const defaultTranscodeTimeout = 2 * time.Hour
+
+// maxTranscodeThreads limita el valor de -threads de FFmpeg para que varios
+// workers concurrentes no agoten la CPU del host.
+const maxTranscodeThreads = 4
+
+func transcodeThreadCount() int {
+	threads := runtime.NumCPU()
+	if threads > maxTranscodeThreads {
+		threads = maxTranscodeThreads
+	}
+	if threads < 1 {
+		threads = 1
+	}
+	return threads
+}
+
+// TranscodeVideo procesa un video a DASH con múltiples calidades.
+// La llamada completa está acotada por defaultTranscodeTimeout.
 func TranscodeVideo(inputPath string, outputDir string) (*TranscodeResult, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTranscodeTimeout)
+	defer cancel()
+	return transcodeVideoContext(ctx, inputPath, outputDir)
+}
+
+// transcodeJob añade el timeout por trabajo respetando la cancelación de la cola.
+func transcodeJob(ctx context.Context, inputPath, outputDir string) (*TranscodeResult, error) {
+	jobCtx, cancel := context.WithTimeout(ctx, defaultTranscodeTimeout)
+	defer cancel()
+	return transcodeVideoContext(jobCtx, inputPath, outputDir)
+}
+
+// transcodeVideoContext ejecuta el pipeline DASH/HLS/miniaturas hasta terminar
+// o hasta que ctx se cancele. Cada pasada de FFmpeg usa exec.CommandContext
+// para que la cancelación termine el proceso hijo.
+func transcodeVideoContext(ctx context.Context, inputPath string, outputDir string) (*TranscodeResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("transcodificación cancelada: %w", err)
+	}
+
+	// Resolver ambas rutas a absolutas evita que los muxers/demuxers de
+	// FFmpeg dupliquen directorios relativos dentro de los manifests (#28).
+	absInputPath, err := filepath.Abs(inputPath)
+	if err != nil {
+		return nil, fmt.Errorf("error resolviendo ruta de entrada: %w", err)
+	}
+	absOutputDir, err := filepath.Abs(outputDir)
+	if err != nil {
+		return nil, fmt.Errorf("error resolviendo directorio de salida: %w", err)
+	}
+	inputPath = absInputPath
+	outputDir = absOutputDir
+
 	startTime := time.Now()
 
 	// Detectar hardware disponible
@@ -475,7 +530,7 @@ func TranscodeVideo(inputPath string, outputDir string) (*TranscodeResult, error
 
 	// Opciones globales de encoding (para calidad pro y concurrencia)
 	args = append(args,
-		"-threads", "0",
+		"-threads", strconv.Itoa(transcodeThreadCount()),
 		"-force_key_frames", "expr:gte(t,n_forced*5)", // Keyframe basado en tiempo real
 		"-sc_threshold", "0", // Desactivar detección de cambio de escena
 		"-avoid_negative_ts", "make_zero",
@@ -497,7 +552,7 @@ func TranscodeVideo(inputPath string, outputDir string) (*TranscodeResult, error
 		filepath.Join(outputDir, "manifest.mpd"),
 	)
 
-	cmd := exec.Command("ffmpeg", args...)
+	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
 
 	// Capturar salida para logs
 	cmd.Stderr = os.Stderr
@@ -528,7 +583,7 @@ func TranscodeVideo(inputPath string, outputDir string) (*TranscodeResult, error
 		"-master_pl_name", "master.m3u8",
 		hlsManifestPath,
 	}
-	hlsCmd := exec.Command("ffmpeg", hlsArgs...)
+	hlsCmd := exec.CommandContext(ctx, "ffmpeg", hlsArgs...)
 	hlsCmd.Stderr = os.Stderr
 	hlsCmd.Stdout = os.Stdout
 	fmt.Printf("📺 Generando HLS (remux desde DASH encoded ladder)...\n")
@@ -542,11 +597,18 @@ func TranscodeVideo(inputPath string, outputDir string) (*TranscodeResult, error
 	// Pass 3: thumbnail sprite (160x90 tiles in a 10x10 grid, 1 frame per 5s).
 	// Reads the ORIGINAL input path (not the DASH .m4s segments): those are
 	// non-seekable media fragments without their init.mp4, and the source
-	// is local so the I/O cost is negligible. The `thumbnail` filter is
-	// keyframe-based which matches the testsrc/live-cam case perfectly; for
-	// already-encoded content it re-reads from the source's keyframes,
-	// which is exactly what we want. -update 1 makes the image2 muxer
-	// overwrite the single file (default would be thumbnails.jpg, thumb0001.jpg, ...).
+	// is local so the I/O cost is negligible. -update 1 makes the image2
+	// muxer overwrite the single file (default would be thumbnails.jpg,
+	// thumb0001.jpg, ...).
+	//
+	// Filter chain (fixes the ffmpeg 8 thumbnail-pass failure):
+	//   - fps=1/5 BEFORE tile: each tile n holds the sample at t=5n, aligned
+	//     with GenerateThumbnailsVTT cues. The old `thumbnail,scale,fps,tile`
+	//     order emitted zero frames there on ffmpeg 8 (exit 234).
+	//   - format=yuvj420p: ffmpeg 8's mjpeg encoder rejects limited-range
+	//     yuv420p ("Non full-range YUV is non-standard"), which is exactly
+	//     what ordinary yuv420p uploads produce; full-range YUV is the
+	//     native JPEG format and works on older ffmpeg too.
 	// Pass-3 is sequential and runs after the HLS pass for now (simpler
 	// rollout); the design's full async decoupled pipeline is out of scope
 	// for PR #2 (see task 2.1 notes — "do not block segment serving on
@@ -555,12 +617,12 @@ func TranscodeVideo(inputPath string, outputDir string) (*TranscodeResult, error
 	thumbArgs := []string{
 		"-y",
 		"-i", inputPath,
-		"-vf", "thumbnail,scale=160:90,fps=1/5,tile=10x10",
+		"-vf", "fps=1/5,scale=160:90,tile=10x10,format=yuvj420p",
 		"-frames:v", "1",
 		"-update", "1",
 		thumbSpritePath,
 	}
-	thumbCmd := exec.Command("ffmpeg", thumbArgs...)
+	thumbCmd := exec.CommandContext(ctx, "ffmpeg", thumbArgs...)
 	thumbCmd.Stderr = os.Stderr
 	thumbCmd.Stdout = os.Stdout
 	fmt.Printf("🖼️  Generando sprite de miniaturas (10x10 tiles @ 1f/5s)...\n")
