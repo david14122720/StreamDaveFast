@@ -1,0 +1,14 @@
+# Copiá este archivo a .env (local, nunca versionado) y completá los valores.
+# APP_USER y APP_PASSWORD_HASH son obligatorias para arrancar el servidor.
+
+APP_USER=admin
+APP_PASSWORD_HASH=
+
+# Generá el hash bcrypt de tu contraseña con:
+#   go run . -hash-password
+
+# Códec de salida (opcional): auto (por defecto), av1, h265 o h264
+# STREAM_VIDEO_CODEC=auto
+
+# Puerto HTTP (opcional, por defecto 8080)
+# PORT=8080
