@@ -26,6 +26,8 @@ RUN mkdir -p Videos processed
 
 COPY --from=builder /app/streamdavefast .
 COPY --from=builder /app/index.html .
+COPY --from=builder /app/sw.js .
+COPY --from=builder /app/manifest.webmanifest .
 COPY --from=builder /app/assets ./assets
 
 RUN chown -R app:app /app
