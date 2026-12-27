@@ -2,11 +2,17 @@ package processor
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"image/jpeg"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -229,10 +235,13 @@ func TestGenerateThumbnailsVTT(t *testing.T) {
 		{"zero duration", 0, 1, "0,0", "00:00:00.000"},
 		{"short below one sample (3s)", 3, 1, "0,0", "00:00:03.000"},
 		{"exact 5s one sample", 5, 1, "0,0", "00:00:05.000"},
+		{"6s keeps 5s interval (1 sample)", 6, 1, "0,0", "00:00:05.000"},
 		{"11s two samples, second tile in col1", 11, 2, "0,0", "00:00:10.000"},
 		{"100s twenty samples (1 per 5s)", 100, 20, "0,0", "00:01:40.000"},
+		{"120s twenty-four samples (1 per 5s)", 120, 24, "0,0", "00:02:00.000"},
 		{"500s exactly = 100 samples fills grid", 500, 100, "0,0", "00:08:20.000"},
-		{"505s = 101 samples (one past grid end)", 505, 101, "0,0", "00:08:25.000"},
+		{"505s widens interval to 6s = 84 samples", 505, 84, "0,0", "00:08:24.000"},
+		{"3600s widens interval to 36s = 100 samples", 3600, 100, "0,0", "01:00:00.000"},
 	}
 
 	for _, tc := range cases {
@@ -263,6 +272,239 @@ func TestGenerateThumbnailsVTT(t *testing.T) {
 				t.Errorf("last cue end = %q, want %q", lastEnd, tc.wantLastEnd)
 			}
 		})
+	}
+}
+
+// TestGenerateThumbnailsVTTCoordinatesWithinGrid guards the documented
+// >8m20s limitation: every cue must point at a tile inside the 10x10 grid
+// (sprite is 1600x900) and total cues must never exceed 100 tiles.
+func TestGenerateThumbnailsVTTCoordinatesWithinGrid(t *testing.T) {
+	for _, duration := range []float64{0, 1, 6, 120, 500, 505, 3600, 100000} {
+		body := GenerateThumbnailsVTT(duration)
+		cues := 0
+		rowsSeen := map[int]bool{}
+		for _, line := range strings.Split(body, "\n") {
+			if !strings.Contains(line, "#xywh=") {
+				continue
+			}
+			var x, y, w, h int
+			if _, err := fmt.Sscanf(line, "thumbnails.jpg#xywh=%d,%d,%d,%d", &x, &y, &w, &h); err != nil {
+				t.Fatalf("duration %v: malformed cue %q: %v", duration, line, err)
+			}
+			cues++
+			if w != thumbTileW || h != thumbTileH {
+				t.Errorf("duration %v: tile size = %dx%d, want %dx%d", duration, w, h, thumbTileW, thumbTileH)
+			}
+			if x < 0 || y < 0 || x+w > thumbCols*thumbTileW || y+h > thumbRows*thumbTileH {
+				t.Errorf("duration %v: cue (%d,%d,%d,%d) outside %dx%d sprite", duration, x, y, w, h, thumbCols*thumbTileW, thumbRows*thumbTileH)
+			}
+			if x%thumbTileW != 0 || y%thumbTileH != 0 {
+				t.Errorf("duration %v: cue (%d,%d) not aligned to tile grid", duration, x, y)
+			}
+			rowsSeen[y/thumbTileH] = true
+		}
+		if cues == 0 {
+			t.Errorf("duration %v: no cues emitted", duration)
+		}
+		if cues > thumbCols*thumbRows {
+			t.Errorf("duration %v: %d cues exceeds 10x10 grid", duration, cues)
+		}
+		wantRows := (cues + thumbCols - 1) / thumbCols
+		if len(rowsSeen) != wantRows {
+			t.Errorf("duration %v: rows = %d, want ceil(%d/10) = %d", duration, len(rowsSeen), cues, wantRows)
+		}
+	}
+}
+
+// TestThumbnailIntervalSec covers the adaptive interval helper: 5s cadence
+// up to 500s (unchanged behavior), widening by whole seconds above that so
+// the 10x10 grid never overflows, and safe fallback for invalid durations.
+func TestThumbnailIntervalSec(t *testing.T) {
+	cases := []struct {
+		duration float64
+		want     int
+	}{
+		{0, 5},
+		{-10, 5},
+		{math.NaN(), 5},
+		{math.Inf(1), 5},
+		{math.Inf(-1), 5},
+		{3, 5},
+		{5, 5},
+		{120, 5},
+		{500, 5},
+		{501, 6},
+		{505, 6},
+		{600, 6},
+		{601, 7},
+		{3600, 36},
+		{10000, 100},
+	}
+	for _, tc := range cases {
+		if got := thumbnailIntervalSec(tc.duration); got != tc.want {
+			t.Errorf("thumbnailIntervalSec(%v) = %d, want %d", tc.duration, got, tc.want)
+		}
+	}
+}
+
+// TestAppendCodecOptionsKeyframeCadence guards the empirically measured GOP
+// misalignment: -g 120/keyint=120 (4s at 30fps) produced extra keyframes at
+// 4s, 9s, 14s... alongside -force_key_frames every 5s. The encoder GOP must
+// stay wide enough not to preempt the 5s forced cadence.
+func TestAppendCodecOptionsKeyframeCadence(t *testing.T) {
+	profile := QualityProfile{Name: "240p", MaxWidth: 426, MaxHeight: 240, VideoBitrate: "400k"}
+	cases := []struct {
+		name      string
+		codec     VideoCodec
+		encoder   string
+		wantParam string
+	}{
+		{"h264", CodecH264, "libx264", "nal-hrd=vbr"},
+		{"h265", CodecH265, "libx265", "scenecut=0:open-gop=0"},
+		{"av1", CodecAV1, "libsvtav1", "rc=1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			config := EncoderConfig{Codec: tc.codec, Encoder: tc.encoder, BitrateRate: 1}
+			args := appendCodecOptions(nil, 0, profile, config, "400k", "600k", "1200k")
+			joined := strings.Join(args, " ")
+			if !strings.Contains(joined, "-g:v:0 300") {
+				t.Errorf("args missing -g:v:0 300; got %s", joined)
+			}
+			if strings.Contains(joined, "keyint=120") {
+				t.Errorf("args still contain conflicting keyint=120; got %s", joined)
+			}
+			if !strings.Contains(joined, tc.wantParam) {
+				t.Errorf("args missing %q; got %s", tc.wantParam, joined)
+			}
+		})
+	}
+}
+
+// TestTranscodeVideoAdaptiveThumbnailsAndCadence is an end-to-end check that
+// a 12s clip produces 2 VTT cues matching 2 filled 160x90 tiles in the
+// 1600x900 sprite, that DASH keyframes follow the 5s cadence (no extra 4s
+// keyframe), and that HLS segments cut near 5s instead of ~9-10s.
+func TestTranscodeVideoAdaptiveThumbnailsAndCadence(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not in PATH; skipping integration test")
+	}
+	dir := t.TempDir()
+	inputPath := filepath.Join(dir, "twelve.mp4")
+	genArgs := []string{
+		"-y", "-f", "lavfi", "-i", "testsrc=duration=12:size=320x240:rate=30",
+		"-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast", inputPath,
+	}
+	genCmd := exec.Command("ffmpeg", genArgs...)
+	genCmd.Stderr = os.Stderr
+	if err := genCmd.Run(); err != nil {
+		t.Fatalf("generate 12s input: %v", err)
+	}
+
+	outputDir := filepath.Join(dir, "out")
+	result, err := TranscodeVideo(inputPath, outputDir)
+	if err != nil {
+		t.Fatalf("TranscodeVideo: %v", err)
+	}
+
+	vttBytes, err := os.ReadFile(result.ThumbnailVTT)
+	if err != nil {
+		t.Fatalf("read thumbnails.vtt: %v", err)
+	}
+	vtt := string(vttBytes)
+	cues := strings.Count(vtt, "#xywh=")
+	if cues != 2 {
+		t.Fatalf("12s VTT cues = %d, want 2 (5s interval, floor(12/5)); body=%s", cues, vtt)
+	}
+	for _, want := range []string{"thumbnails.jpg#xywh=0,0,160,90", "thumbnails.jpg#xywh=160,0,160,90"} {
+		if !strings.Contains(vtt, want) {
+			t.Errorf("VTT missing cue %q; body=%s", want, vtt)
+		}
+	}
+
+	spriteData, err := os.ReadFile(result.ThumbnailSprite)
+	if err != nil {
+		t.Fatalf("read thumbnails.jpg: %v", err)
+	}
+	cfg, err := jpeg.DecodeConfig(strings.NewReader(string(spriteData)))
+	if err != nil {
+		t.Fatalf("decode sprite config: %v", err)
+	}
+	if cfg.Width != thumbCols*thumbTileW || cfg.Height != thumbRows*thumbTileH {
+		t.Errorf("sprite dimensions = %dx%d, want %dx%d", cfg.Width, cfg.Height, thumbCols*thumbTileW, thumbRows*thumbTileH)
+	}
+	img, err := jpeg.Decode(strings.NewReader(string(spriteData)))
+	if err != nil {
+		t.Fatalf("decode sprite JPEG: %v", err)
+	}
+	filledTiles := 0
+	for row := 0; row < thumbRows; row++ {
+		for col := 0; col < thumbCols; col++ {
+			bright := 0
+			for y := row * thumbTileH; y < (row+1)*thumbTileH; y++ {
+				for x := col * thumbTileW; x < (col+1)*thumbTileW; x++ {
+					r, g, b, _ := img.At(x, y).RGBA()
+					if r+g+b > 3*4096 {
+						bright++
+					}
+				}
+			}
+			if bright > 100 {
+				filledTiles++
+			}
+		}
+	}
+	if filledTiles != cues {
+		t.Errorf("sprite filled tiles = %d, VTT cues = %d; must match", filledTiles, cues)
+	}
+
+	if _, err := exec.LookPath("ffprobe"); err == nil {
+		probeKeyframes := exec.Command("ffprobe",
+			"-v", "error", "-select_streams", "v:0",
+			"-show_entries", "packet=pts_time,flags", "-of", "csv=p=0",
+			result.ManifestPath,
+		)
+		keyOut, err := probeKeyframes.Output()
+		if err != nil {
+			t.Fatalf("ffprobe DASH keyframes: %v", err)
+		}
+		var keyTimes []float64
+		for _, line := range strings.Split(strings.TrimSpace(string(keyOut)), "\n") {
+			parts := strings.Split(line, ",")
+			if len(parts) < 2 || !strings.Contains(parts[1], "K") {
+				continue
+			}
+			pts, err := strconv.ParseFloat(parts[0], 64)
+			if err != nil {
+				continue
+			}
+			keyTimes = append(keyTimes, pts)
+		}
+		if len(keyTimes) != 3 {
+			t.Errorf("DASH keyframes = %v, want 3 at ~0s, ~5s, ~10s", keyTimes)
+		}
+		for i := 1; i < len(keyTimes); i++ {
+			if gap := keyTimes[i] - keyTimes[i-1]; gap < 4.5 || gap > 5.6 {
+				t.Errorf("DASH keyframe gap = %.3fs, want ~5s (keyframes=%v)", gap, keyTimes)
+			}
+		}
+
+		firstSeg := filepath.Join(outputDir, "seg-000.ts")
+		probeHLS := exec.Command("ffprobe",
+			"-v", "error", "-show_entries", "format=duration",
+			"-of", "default=nw=1:nk=1", firstSeg,
+		)
+		durOut, err := probeHLS.Output()
+		if err != nil {
+			t.Fatalf("ffprobe first HLS segment: %v", err)
+		}
+		firstDuration, err := strconv.ParseFloat(strings.TrimSpace(string(durOut)), 64)
+		if err != nil {
+			t.Fatalf("parse first HLS segment duration %q: %v", durOut, err)
+		}
+		if firstDuration < 4.0 || firstDuration > 6.0 {
+			t.Errorf("first HLS segment duration = %.3fs, want ~5s (hls_time must match 5s keyframes)", firstDuration)
+		}
 	}
 }
 
@@ -340,5 +582,182 @@ func TestTranscodeVideoThumbnailsLimitedRange(t *testing.T) {
 	}
 	if !strings.HasPrefix(string(vtt), "WEBVTT") {
 		t.Error("thumbnails.vtt missing WEBVTT header")
+	}
+}
+
+func TestFFmpegProgressParser(t *testing.T) {
+	parser := newFFmpegProgressParser(10) // 10s = 10_000_000us
+	steps := []struct {
+		line    string
+		wantPct int
+		wantOK  bool
+	}{
+		{"out_time_us=0", 0, true},
+		{"out_time_us=0", 0, false},
+		{"out_time_us=2500000", 25, true},
+		{"out_time_ms=5000000", 50, true},
+		{"out_time_us=2500000", 0, false},   // regression ignored
+		{"out_time_us=20000000", 100, true}, // clamped to 100
+		{"out_time_us=90000000", 0, false},
+		{"out_time_us=N/A", 0, false},
+		{"progress=continue", 0, false},
+		{"frame=10", 0, false},
+		{"garbage", 0, false},
+	}
+	for _, step := range steps {
+		pct, ok := parser.ParseLine(step.line)
+		if pct != step.wantPct || ok != step.wantOK {
+			t.Errorf("ParseLine(%q) = (%d, %v), want (%d, %v)", step.line, pct, ok, step.wantPct, step.wantOK)
+		}
+	}
+}
+
+func TestFFmpegProgressParserProgressEndAndUnknownDuration(t *testing.T) {
+	p := newFFmpegProgressParser(4)
+	if pct, ok := p.ParseLine("out_time_us=1000000"); !ok || pct != 25 {
+		t.Fatalf("out_time_us=1000000 = (%d, %v), want (25, true)", pct, ok)
+	}
+	if pct, ok := p.ParseLine("progress=end"); !ok || pct != 100 {
+		t.Fatalf("progress=end = (%d, %v), want (100, true)", pct, ok)
+	}
+	if pct, ok := p.ParseLine("progress=end"); ok {
+		t.Errorf("repeated progress=end = (%d, true), want ignored", pct)
+	}
+
+	unknown := newFFmpegProgressParser(0)
+	if pct, ok := unknown.ParseLine("out_time_us=1000000"); ok {
+		t.Errorf("unknown duration out_time_us = (%d, true), want ignored", pct)
+	}
+	if pct, ok := unknown.ParseLine("progress=end"); !ok || pct != 100 {
+		t.Errorf("unknown duration progress=end = (%d, %v), want (100, true)", pct, ok)
+	}
+}
+
+func TestScaleProgress(t *testing.T) {
+	cases := []struct {
+		in, low, high, want int
+	}{
+		{0, 0, 85, 0},
+		{100, 0, 85, 85},
+		{50, 0, 85, 43},
+		{-10, 0, 85, 0},
+		{120, 0, 85, 85},
+		{100, 93, 100, 100},
+	}
+	for _, tc := range cases {
+		if got := scaleProgress(tc.in, tc.low, tc.high); got != tc.want {
+			t.Errorf("scaleProgress(%d, %d, %d) = %d, want %d", tc.in, tc.low, tc.high, got, tc.want)
+		}
+	}
+}
+
+func TestProgressReporterMonotonicAndThreadSafe(t *testing.T) {
+	var mu sync.Mutex
+	var got []int
+	r := newProgressReporter(func(p int) {
+		mu.Lock()
+		got = append(got, p)
+		mu.Unlock()
+	})
+	r.report(30)
+	r.report(30)
+	r.report(-5)
+	r.report(60)
+	r.report(40)
+	r.report(120)
+	if len(got) != 3 || got[0] != 30 || got[1] != 60 || got[2] != 100 {
+		t.Fatalf("sequential progress = %v, want [30 60 100]", got)
+	}
+
+	var mu2 sync.Mutex
+	var got2 []int
+	r2 := newProgressReporter(func(p int) {
+		mu2.Lock()
+		got2 = append(got2, p)
+		mu2.Unlock()
+	})
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func(p int) {
+			defer wg.Done()
+			r2.report(p)
+		}((i + 1) * 5)
+	}
+	wg.Wait()
+
+	mu2.Lock()
+	defer mu2.Unlock()
+	if len(got2) == 0 {
+		t.Fatal("no progress reported concurrently")
+	}
+	prev := -1
+	for _, p := range got2 {
+		if p < 0 || p > 100 {
+			t.Errorf("concurrent progress = %d, want 0..100", p)
+		}
+		if p <= prev {
+			t.Errorf("concurrent progress not strictly increasing: %v", got2)
+			break
+		}
+		prev = p
+	}
+	if got2[len(got2)-1] != 100 {
+		t.Errorf("last concurrent progress = %d, want 100", got2[len(got2)-1])
+	}
+}
+
+func TestTranscodeVideoWithProgressRespectsCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := TranscodeVideoWithProgress(ctx, "missing.mp4", t.TempDir(), nil)
+	if err == nil {
+		t.Fatal("TranscodeVideoWithProgress succeeded with canceled context")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("error = %v, want context.Canceled", err)
+	}
+}
+
+func TestTranscodeVideoWithProgressReportsMonotonicProgress(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not in PATH; skipping integration test")
+	}
+	dir := t.TempDir()
+	inputPath := filepath.Join(dir, "testsrc.mp4")
+	outputDir := filepath.Join(dir, "out")
+	generateTestInput(t, inputPath)
+
+	var mu sync.Mutex
+	var progress []int
+	result, err := TranscodeVideoWithProgress(context.Background(), inputPath, outputDir, func(p int) {
+		mu.Lock()
+		progress = append(progress, p)
+		mu.Unlock()
+	})
+	if err != nil {
+		t.Fatalf("TranscodeVideoWithProgress: %v", err)
+	}
+	if result == nil {
+		t.Fatal("TranscodeVideoWithProgress returned nil result")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(progress) == 0 {
+		t.Fatal("no progress callbacks were invoked")
+	}
+	prev := -1
+	for _, p := range progress {
+		if p < 0 || p > 100 {
+			t.Errorf("progress %d out of range 0..100", p)
+		}
+		if p < prev {
+			t.Errorf("progress decreased from %d to %d (all=%v)", prev, p, progress)
+		}
+		prev = p
+	}
+	if progress[len(progress)-1] != 100 {
+		t.Errorf("final progress = %d, want 100 (all=%v)", progress[len(progress)-1], progress)
 	}
 }

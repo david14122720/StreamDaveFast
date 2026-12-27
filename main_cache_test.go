@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -199,6 +200,52 @@ func TestSegmentCache_UpdateOversizedKeepsPreviousValue(t *testing.T) {
 	}
 	if !bytes.Equal(got, []byte("old")) {
 		t.Errorf("got %q, want %q", got, "old")
+	}
+}
+
+func TestSegmentCache_HasAndCanStore(t *testing.T) {
+	c := NewSegmentCache(10, int64(numShards*100))
+	if c.Has("k") {
+		t.Error("empty cache should not report key as present")
+	}
+	if !c.CanStore(0) || !c.CanStore(10) {
+		t.Error("sizes within limits should be storable")
+	}
+	if c.CanStore(-1) || c.CanStore(11) {
+		t.Error("negative or over-maxEntry sizes should not be storable")
+	}
+
+	c.Put("k", []byte("hello"))
+	if !c.Has("k") {
+		t.Error("expected cached key to be present")
+	}
+	c.Delete("k")
+	if c.Has("k") {
+		t.Error("deleted key should not be present")
+	}
+}
+
+func TestNextSequentialSegmentPath(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "dash", in: filepath.Join("processed", "demo", "chunk-stream0-00001.m4s"), want: filepath.Join("processed", "demo", "chunk-stream0-00002.m4s")},
+		{name: "dash carries", in: filepath.Join("processed", "demo", "chunk-stream2-00099.m4s"), want: filepath.Join("processed", "demo", "chunk-stream2-00100.m4s")},
+		{name: "hls", in: filepath.Join("processed", "demo", "seg-000.ts"), want: filepath.Join("processed", "demo", "seg-001.ts")},
+		{name: "hls carries", in: filepath.Join("processed", "demo", "seg-009.ts"), want: filepath.Join("processed", "demo", "seg-010.ts")},
+		{name: "dash init skipped", in: filepath.Join("processed", "demo", "init-stream0.m4s"), want: ""},
+		{name: "init skipped", in: filepath.Join("processed", "demo", "init-0.m4s"), want: ""},
+		{name: "manifest skipped", in: filepath.Join("processed", "demo", "manifest.mpd"), want: ""},
+		{name: "non sequential m4s skipped", in: filepath.Join("processed", "demo", "other.m4s"), want: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := nextSequentialSegmentPath(tc.in); got != tc.want {
+				t.Errorf("nextSequentialSegmentPath(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
 	}
 }
 

@@ -362,6 +362,8 @@ func TestShouldGzipContentTypes(t *testing.T) {
 		{"application/dash+xml", true},
 		{"application/vnd.apple.mpegurl", true},
 		{"image/svg+xml", true},
+		{"text/event-stream", false},
+		{"text/event-stream; charset=utf-8", false},
 		{"video/mp2t", false},
 		{"video/iso.segment", false},
 		{"video/mp4", false},
@@ -373,5 +375,30 @@ func TestShouldGzipContentTypes(t *testing.T) {
 		if got := shouldGzip(tc.contentType); got != tc.want {
 			t.Errorf("shouldGzip(%q) = %v, want %v", tc.contentType, got, tc.want)
 		}
+	}
+}
+
+func TestGzipMiddleware_DoesNotCompressEventStream(t *testing.T) {
+	payload := "event: jobs\ndata: " + strings.Repeat(`[{"id":"job_1"}]`, 30) + "\n\n"
+	handler := gzipMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = io.WriteString(w, payload)
+		w.(http.Flusher).Flush()
+	}))
+
+	req := httptest.NewRequest("GET", "/api/events", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+
+	if got := rr.Header().Get("Content-Encoding"); got != "" {
+		t.Fatalf("SSE must not be gzipped, got Content-Encoding=%q", got)
+	}
+	if got := rr.Body.String(); got != payload {
+		t.Errorf("SSE body mismatch: got %d bytes, want %d", len(got), len(payload))
+	}
+	if got := rr.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control: got %q, want no-store", got)
 	}
 }

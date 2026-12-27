@@ -1,14 +1,17 @@
 package processor
 
 import (
+	"bufio"
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -70,9 +73,10 @@ type TranscodeResult struct {
 }
 
 // Thumbnail grid geometry for the sprite + VTT. One 10x10 tile grid of 160x90
-// thumbnails covers 100 samples × 5s = 500s (~8m 20s) per sprite. Longer
-// videos would need multiple sprites; for PR #2 we keep the single-sprite
-// per-video simplification (see design §thumbnail-previews + task 2.1 notes).
+// thumbnails holds at most 100 samples. Short videos keep the 5s cadence
+// (100 samples cover 500s); longer videos widen the sampling interval so the
+// whole duration fits in the same single sprite without tiles outside the
+// 1600x900 grid (see thumbnailIntervalSec).
 const (
 	thumbTileW     = 160
 	thumbTileH     = 90
@@ -80,6 +84,22 @@ const (
 	thumbRows      = 10
 	thumbSampleSec = 5
 )
+
+// thumbnailIntervalSec returns the whole-second sampling interval shared by
+// the WebVTT generator and the FFmpeg sprite pass. Durations up to 500s keep
+// the original 5s interval; longer durations widen it to ceil(duration/100)
+// seconds so the number of samples never exceeds the 10x10 grid capacity.
+// Non-finite or non-positive durations fall back to the 5s interval.
+func thumbnailIntervalSec(duration float64) int {
+	if duration <= 0 || math.IsNaN(duration) || math.IsInf(duration, 0) {
+		return thumbSampleSec
+	}
+	interval := int(math.Ceil(duration / float64(thumbCols*thumbRows)))
+	if interval < thumbSampleSec {
+		return thumbSampleSec
+	}
+	return interval
+}
 
 // formatVTTTimestamp renders seconds as a WebVTT timestamp (HH:MM:SS.mmm).
 // Negative or zero values collapse to 00:00:00.000.
@@ -94,19 +114,20 @@ func formatVTTTimestamp(seconds float64) string {
 }
 
 // GenerateThumbnailsVTT builds the WebVTT sprite pointer file for one video.
-// It emits one cue per 5s sample across [0, duration], with #xywh matching
-// the 10x10 grid layout produced by the thumbnail FFmpeg pass. Pure Go, no
-// FFmpeg involvement — callers write the result to disk in one syscall.
+// It emits one cue per sample across [0, duration], using the same adaptive
+// interval as the FFmpeg sprite pass (5s up to 500s, then widened so the
+// 10x10 grid holds every cue). Pure Go, no FFmpeg involvement — callers write
+// the result to disk in one syscall.
 //
-// Note: when duration is shorter than a single sample (duration < 5s) we
-// still emit exactly one cue covering 0..duration so the player always has
+// Note: when duration is shorter than a single sample (duration < interval) we
+// still emit exactly one cue covering [0, duration] so the player always has
 // at least one tile to draw.
 func GenerateThumbnailsVTT(duration float64) string {
 	var b strings.Builder
 	b.WriteString("WEBVTT\n\n")
 
-	if duration <= 0 {
-		// Edge case: zero-length source. Emit a single cue that just
+	if duration <= 0 || math.IsNaN(duration) || math.IsInf(duration, 0) {
+		// Edge case: zero/unknown-length source. Emit a single cue that just
 		// points at tile (0,0); downstream code will never seek into it
 		// because v.duration is also 0.
 		b.WriteString(fmt.Sprintf("00:00:00.000 --> 00:00:00.000\n"))
@@ -114,15 +135,20 @@ func GenerateThumbnailsVTT(duration float64) string {
 		return b.String()
 	}
 
-	// Number of 5s samples that fit in the video. We always emit at least
-	// one cue so the player has a tile for t=0.
-	samples := int(duration / float64(thumbSampleSec))
+	interval := thumbnailIntervalSec(duration)
+	// Number of samples that fit in the video. We always emit at least one
+	// cue so the player has a tile for t=0, and cap at grid capacity as a
+	// belt-and-braces guard for any floating-point edge case.
+	samples := int(duration / float64(interval))
 	if samples < 1 {
 		samples = 1
 	}
+	if maxSamples := thumbCols * thumbRows; samples > maxSamples {
+		samples = maxSamples
+	}
 	for i := 0; i < samples; i++ {
-		startSec := float64(i) * float64(thumbSampleSec)
-		endSec := startSec + float64(thumbSampleSec)
+		startSec := float64(i) * float64(interval)
+		endSec := startSec + float64(interval)
 		if endSec > duration {
 			endSec = duration
 		}
@@ -340,7 +366,7 @@ func appendCodecOptions(args []string, streamIndex int, profile QualityProfile, 
 		fmt.Sprintf("-c:v:%d", streamIndex), config.Encoder,
 		fmt.Sprintf("-b:v:%d", streamIndex), videoBitrate,
 		"-filter:v:"+fmt.Sprintf("%d", streamIndex), dashScaleFilter(profile),
-		fmt.Sprintf("-g:v:%d", streamIndex), "120",
+		fmt.Sprintf("-g:v:%d", streamIndex), strconv.Itoa(transcodeGOPFrames),
 	)
 
 	switch config.Codec {
@@ -357,7 +383,7 @@ func appendCodecOptions(args []string, streamIndex int, profile QualityProfile, 
 			fmt.Sprintf("-preset:v:%d", streamIndex), "fast",
 			fmt.Sprintf("-crf:v:%d", streamIndex), "24",
 			fmt.Sprintf("-tag:v:%d", streamIndex), "hvc1",
-			fmt.Sprintf("-x265-params:v:%d", streamIndex), "keyint=120:min-keyint=120:scenecut=0:open-gop=0",
+			fmt.Sprintf("-x265-params:v:%d", streamIndex), "scenecut=0:open-gop=0",
 			fmt.Sprintf("-pix_fmt:v:%d", streamIndex), "yuv420p",
 		)
 	case CodecH264:
@@ -379,7 +405,7 @@ func appendCodecOptions(args []string, streamIndex int, profile QualityProfile, 
 			fmt.Sprintf("-profile:v:%d", streamIndex), h264Profile,
 			fmt.Sprintf("-level:v:%d", streamIndex), level,
 			fmt.Sprintf("-crf:v:%d", streamIndex), crf,
-			fmt.Sprintf("-x264-params:v:%d", streamIndex), "nal-hrd=vbr:keyint=120:min-keyint=120",
+			fmt.Sprintf("-x264-params:v:%d", streamIndex), "nal-hrd=vbr",
 			fmt.Sprintf("-pix_fmt:v:%d", streamIndex), "yuv420p",
 		)
 	}
@@ -394,6 +420,163 @@ const defaultTranscodeTimeout = 2 * time.Hour
 // maxTranscodeThreads limita el valor de -threads de FFmpeg para que varios
 // workers concurrentes no agoten la CPU del host.
 const maxTranscodeThreads = 4
+
+// transcodeGOPFrames mantiene el GOP del encoder por encima del intervalo de
+// keyframes forzados de 5s (-force_key_frames en transcodeVideoContext) para
+// que ningún encoder adelante un keyframe extra (ej. 120 frames = 4s a 30fps
+// generaba keyframes en 4s, 9s, 14s... además de los de 5s). 300 frames cubre
+// 5s hasta 60fps y deja que el cadence forzado gobierne el GOP real.
+const transcodeGOPFrames = 300
+
+const (
+	// Fases del pipeline: el encode DASH domina el costo (0-85%), el remux
+	// HLS y el sprite de miniaturas completan el resto.
+	dashProgressMax = 85
+	hlsProgressDone = 93
+)
+
+// ffmpegProgressParser traduce las líneas key=value de `ffmpeg -progress
+// pipe:1` (out_time_us/out_time_ms y progress) a porcentajes 0-100
+// monótonos y acotados respecto de la duración del video.
+type ffmpegProgressParser struct {
+	durationUs  int64
+	lastPercent int
+}
+
+func newFFmpegProgressParser(durationSeconds float64) *ffmpegProgressParser {
+	var durationUs int64
+	if durationSeconds > 0 {
+		durationUs = int64(durationSeconds * 1e6)
+	}
+	return &ffmpegProgressParser{durationUs: durationUs, lastPercent: -1}
+}
+
+func (p *ffmpegProgressParser) ParseLine(line string) (int, bool) {
+	line = strings.TrimSpace(line)
+	key, value, ok := strings.Cut(line, "=")
+	if !ok {
+		return 0, false
+	}
+	key = strings.TrimSpace(key)
+	value = strings.TrimSpace(value)
+
+	var percent int
+	switch key {
+	case "out_time_us", "out_time_ms":
+		// FFmpeg reporta ambos campos en microsegundos.
+		if p.durationUs <= 0 {
+			return 0, false
+		}
+		us, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		switch {
+		case us <= 0:
+			percent = 0
+		case us >= p.durationUs:
+			percent = 100
+		default:
+			percent = int((us*100 + p.durationUs/2) / p.durationUs)
+		}
+	case "progress":
+		if value != "end" {
+			return 0, false
+		}
+		percent = 100
+	default:
+		return 0, false
+	}
+
+	if percent < 0 {
+		percent = 0
+	}
+	if percent > 100 {
+		percent = 100
+	}
+	if percent <= p.lastPercent {
+		return 0, false
+	}
+	p.lastPercent = percent
+	return percent, true
+}
+
+// progressReporter serializa y vuelve monótonas las notificaciones al
+// callback de progreso, que puede invocarse desde la goroutine del scanner.
+type progressReporter struct {
+	mu         sync.Mutex
+	last       int
+	onProgress func(int)
+}
+
+func newProgressReporter(onProgress func(int)) *progressReporter {
+	return &progressReporter{last: -1, onProgress: onProgress}
+}
+
+func (r *progressReporter) report(percent int) {
+	if r == nil || r.onProgress == nil {
+		return
+	}
+	if percent < 0 {
+		percent = 0
+	}
+	if percent > 100 {
+		percent = 100
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if percent <= r.last {
+		return
+	}
+	r.last = percent
+	r.onProgress(percent)
+}
+
+func scaleProgress(percent, low, high int) int {
+	if percent < 0 {
+		percent = 0
+	}
+	if percent > 100 {
+		percent = 100
+	}
+	if high < low {
+		high = low
+	}
+	return low + (percent*(high-low)+50)/100
+}
+
+// runFFmpegWithProgress ejecuta una pasada de FFmpeg manteniendo stderr en
+// os.Stderr (preserva la salida de diagnóstico de errores) y parseando el
+// stdout de `-progress pipe:1` cuando hay un reporter activo.
+func runFFmpegWithProgress(ctx context.Context, args []string, parser *ffmpegProgressParser, low, high int, reporter *progressReporter) error {
+	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
+	cmd.Stderr = os.Stderr
+	if parser == nil || reporter == nil || reporter.onProgress == nil {
+		cmd.Stdout = os.Stdout
+		return cmd.Run()
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		scanner := bufio.NewScanner(stdout)
+		for scanner.Scan() {
+			if percent, ok := parser.ParseLine(scanner.Text()); ok {
+				reporter.report(scaleProgress(percent, low, high))
+			}
+		}
+	}()
+	// Drenar stdout antes de Wait (requisito de StdoutPipe); el proceso
+	// cierra el pipe al terminar o al ser cancelado por ctx.
+	<-done
+	return cmd.Wait()
+}
 
 func transcodeThreadCount() int {
 	threads := runtime.NumCPU()
@@ -414,17 +597,29 @@ func TranscodeVideo(inputPath string, outputDir string) (*TranscodeResult, error
 	return transcodeVideoContext(ctx, inputPath, outputDir)
 }
 
-// transcodeJob añade el timeout por trabajo respetando la cancelación de la cola.
-func transcodeJob(ctx context.Context, inputPath, outputDir string) (*TranscodeResult, error) {
+// TranscodeVideoWithProgress ejecuta el pipeline completo (DASH, HLS y
+// miniaturas) y notifica el progreso estimado 0-100 mediante onProgress.
+// Las actualizaciones son monótonas y seguras para uso concurrente; ctx
+// cancela el trabajo y el timeout por trabajo sigue acotado.
+func TranscodeVideoWithProgress(ctx context.Context, inputPath, outputDir string, onProgress func(int)) (*TranscodeResult, error) {
 	jobCtx, cancel := context.WithTimeout(ctx, defaultTranscodeTimeout)
 	defer cancel()
-	return transcodeVideoContext(jobCtx, inputPath, outputDir)
+	return transcodeVideoContextWithProgress(jobCtx, inputPath, outputDir, onProgress)
+}
+
+// transcodeJob añade el timeout por trabajo respetando la cancelación de la cola.
+func transcodeJob(ctx context.Context, inputPath, outputDir string, onProgress func(int)) (*TranscodeResult, error) {
+	return TranscodeVideoWithProgress(ctx, inputPath, outputDir, onProgress)
 }
 
 // transcodeVideoContext ejecuta el pipeline DASH/HLS/miniaturas hasta terminar
 // o hasta que ctx se cancele. Cada pasada de FFmpeg usa exec.CommandContext
 // para que la cancelación termine el proceso hijo.
 func transcodeVideoContext(ctx context.Context, inputPath string, outputDir string) (*TranscodeResult, error) {
+	return transcodeVideoContextWithProgress(ctx, inputPath, outputDir, nil)
+}
+
+func transcodeVideoContextWithProgress(ctx context.Context, inputPath string, outputDir string, onProgress func(int)) (*TranscodeResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("transcodificación cancelada: %w", err)
 	}
@@ -483,6 +678,14 @@ func transcodeVideoContext(ctx context.Context, inputPath string, outputDir stri
 	// Seleccionar perfiles adecuados
 	profiles := SelectProfiles(width, height)
 	fmt.Printf("🎯 Perfiles seleccionados: %d variantes\n", len(profiles))
+
+	// Duración única para progreso, VTT y resultado.
+	duration := 0.0
+	if durationText, err := GetVideoDuration(inputPath); err == nil {
+		duration, _ = strconv.ParseFloat(durationText, 64)
+	}
+	reporter := newProgressReporter(onProgress)
+	progressParser := newFFmpegProgressParser(duration)
 
 	// Construir argumentos de FFmpeg
 	args := []string{}
@@ -549,14 +752,11 @@ func transcodeVideoContext(ctx context.Context, inputPath string, outputDir stri
 		"-init_seg_name", "init-$RepresentationID$.m4s",
 		"-media_seg_name", "chunk-$RepresentationID$-$Number%05d$.m4s",
 		"-adaptation_sets", "id=0,streams=v id=1,streams=a",
-		filepath.Join(outputDir, "manifest.mpd"),
 	)
-
-	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
-
-	// Capturar salida para logs
-	cmd.Stderr = os.Stderr
-	cmd.Stdout = os.Stdout
+	if onProgress != nil {
+		args = append(args, "-progress", "pipe:1")
+	}
+	args = append(args, filepath.Join(outputDir, "manifest.mpd"))
 
 	fmt.Printf("🎬 Iniciando transcodificación de %s...\n", filepath.Base(inputPath))
 	fmt.Printf("   🎵 Audio: Master Audio AAC 128kbps (Continuo)\n")
@@ -564,21 +764,25 @@ func transcodeVideoContext(ctx context.Context, inputPath string, outputDir stri
 		fmt.Printf("   📺 %s (%s) - Video: %s\n", p.Name, p.Label, adjustedBitrate(p, encoderConfig))
 	}
 
-	if err := cmd.Run(); err != nil {
+	if err := runFFmpegWithProgress(ctx, args, progressParser, 0, dashProgressMax, reporter); err != nil {
 		return nil, fmt.Errorf("error en transcodificación: %w", err)
 	}
+	reporter.report(dashProgressMax)
 
 	// Pass 2: HLS muxer (remux only, no re-encode).
 	// Reads the DASH encoded ladder from disk and rewraps it as HLS
 	// (.m3u8 + .ts segments) so iOS Safari can play the same encoded
 	// content via Shaka's HLS engine. See decision A2.
+	// -hls_time matches the 5s DASH segment/keyframe cadence: measured with
+	// -hls_time 6 the HLS muxer waited for the next keyframe and emitted a
+	// ~9s first segment (slow-network startup penalty) instead of ~5s.
 	hlsManifestPath := filepath.Join(outputDir, "master.m3u8")
 	hlsArgs := []string{
 		"-y",
 		"-i", filepath.Join(outputDir, "manifest.mpd"),
 		"-c", "copy",
 		"-f", "hls",
-		"-hls_time", "6",
+		"-hls_time", "5",
 		"-hls_segment_filename", filepath.Join(outputDir, "seg-%03d.ts"),
 		"-master_pl_name", "master.m3u8",
 		hlsManifestPath,
@@ -590,11 +794,12 @@ func transcodeVideoContext(ctx context.Context, inputPath string, outputDir stri
 	if err := hlsCmd.Run(); err != nil {
 		return nil, fmt.Errorf("error en pass HLS: %w", err)
 	}
+	reporter.report(hlsProgressDone)
 
 	elapsed := time.Since(startTime)
 	fmt.Printf("✅ Transcodificación completada en %s\n", elapsed.Round(time.Second))
 
-	// Pass 3: thumbnail sprite (160x90 tiles in a 10x10 grid, 1 frame per 5s).
+	// Pass 3: thumbnail sprite (160x90 tiles in a 10x10 grid).
 	// Reads the ORIGINAL input path (not the DASH .m4s segments): those are
 	// non-seekable media fragments without their init.mp4, and the source
 	// is local so the I/O cost is negligible. -update 1 makes the image2
@@ -602,9 +807,11 @@ func transcodeVideoContext(ctx context.Context, inputPath string, outputDir stri
 	// thumb0001.jpg, ...).
 	//
 	// Filter chain (fixes the ffmpeg 8 thumbnail-pass failure):
-	//   - fps=1/5 BEFORE tile: each tile n holds the sample at t=5n, aligned
-	//     with GenerateThumbnailsVTT cues. The old `thumbnail,scale,fps,tile`
-	//     order emitted zero frames there on ffmpeg 8 (exit 234).
+	//   - fps=1/<interval> BEFORE tile: each tile n holds the sample at
+	//     t=interval*n, aligned with GenerateThumbnailsVTT cues. The old
+	//     `thumbnail,scale,fps,tile` order emitted zero frames there on
+	//     ffmpeg 8 (exit 234). <interval> comes from thumbnailIntervalSec so
+	//     long videos widen the cadence and stay inside the 10x10 grid.
 	//   - format=yuvj420p: ffmpeg 8's mjpeg encoder rejects limited-range
 	//     yuv420p ("Non full-range YUV is non-standard"), which is exactly
 	//     what ordinary yuv420p uploads produce; full-range YUV is the
@@ -614,10 +821,13 @@ func transcodeVideoContext(ctx context.Context, inputPath string, outputDir stri
 	// for PR #2 (see task 2.1 notes — "do not block segment serving on
 	// thumbnail completion" is deferred to a follow-up).
 	thumbSpritePath := filepath.Join(outputDir, "thumbnails.jpg")
+	thumbInterval := thumbnailIntervalSec(duration)
+	thumbFilter := fmt.Sprintf("fps=1/%d,scale=%d:%d,tile=%dx%d,format=yuvj420p",
+		thumbInterval, thumbTileW, thumbTileH, thumbCols, thumbRows)
 	thumbArgs := []string{
 		"-y",
 		"-i", inputPath,
-		"-vf", "fps=1/5,scale=160:90,tile=10x10,format=yuvj420p",
+		"-vf", thumbFilter,
 		"-frames:v", "1",
 		"-update", "1",
 		thumbSpritePath,
@@ -625,7 +835,7 @@ func transcodeVideoContext(ctx context.Context, inputPath string, outputDir stri
 	thumbCmd := exec.CommandContext(ctx, "ffmpeg", thumbArgs...)
 	thumbCmd.Stderr = os.Stderr
 	thumbCmd.Stdout = os.Stdout
-	fmt.Printf("🖼️  Generando sprite de miniaturas (10x10 tiles @ 1f/5s)...\n")
+	fmt.Printf("🖼️  Generando sprite de miniaturas (10x10 tiles @ 1/%ds)...\n", thumbInterval)
 	if err := thumbCmd.Run(); err != nil {
 		return nil, fmt.Errorf("error en pass thumbnails: %w", err)
 	}
@@ -634,9 +844,7 @@ func transcodeVideoContext(ctx context.Context, inputPath string, outputDir stri
 	// one syscall. We derive duration from the source so the last cue is
 	// clamped to actual content length (avoids a 5s overlap past EOF).
 	thumbVTTPath := filepath.Join(outputDir, "thumbnails.vtt")
-	thumbDuration, _ := GetVideoDuration(inputPath)
-	thumbDurationF, _ := strconv.ParseFloat(thumbDuration, 64)
-	vttBody := GenerateThumbnailsVTT(thumbDurationF)
+	vttBody := GenerateThumbnailsVTT(duration)
 	if err := os.WriteFile(thumbVTTPath, []byte(vttBody), 0o644); err != nil {
 		return nil, fmt.Errorf("error escribiendo thumbnails.vtt: %w", err)
 	}
@@ -646,10 +854,7 @@ func transcodeVideoContext(ctx context.Context, inputPath string, outputDir stri
 	for i, p := range profiles {
 		qualityNames[i] = p.Name
 	}
-	duration := 0.0
-	if durationText, err := GetVideoDuration(inputPath); err == nil {
-		duration, _ = strconv.ParseFloat(durationText, 64)
-	}
+	reporter.report(100)
 
 	return &TranscodeResult{
 		VideoName:       filepath.Base(inputPath),

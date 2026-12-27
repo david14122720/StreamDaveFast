@@ -42,7 +42,7 @@ type Job struct {
 	FinishedAt *time.Time       `json:"finished_at,omitempty"`
 }
 
-type transcodeFunc func(ctx context.Context, inputPath, outputDir string) (*TranscodeResult, error)
+type transcodeFunc func(ctx context.Context, inputPath, outputDir string, onProgress func(int)) (*TranscodeResult, error)
 
 // Queue gestiona los trabajos de transcodificación en segundo plano
 type Queue struct {
@@ -50,6 +50,10 @@ type Queue struct {
 	pending chan *Job
 	mu      sync.RWMutex
 	wg      sync.WaitGroup
+
+	// subscribers reciben snapshots inmutables en cada cambio de estado o
+	// progreso; el envío es no bloqueante y colapsa al último snapshot.
+	subscribers map[chan []*Job]struct{}
 
 	// sendMu serializa Enqueue y el cierre de pending para que nunca se
 	// envíe a un canal ya cerrado.
@@ -72,11 +76,12 @@ func newQueue(workers int, transcode transcodeFunc) *Queue {
 		transcode = transcodeJob
 	}
 	q := &Queue{
-		jobs:      make(map[string]*Job),
-		pending:   make(chan *Job, 100), // Buffer de 100 trabajos
-		ctx:       ctx,
-		cancel:    cancel,
-		transcode: transcode,
+		jobs:        make(map[string]*Job),
+		pending:     make(chan *Job, 100), // Buffer de 100 trabajos
+		subscribers: make(map[chan []*Job]struct{}),
+		ctx:         ctx,
+		cancel:      cancel,
+		transcode:   transcode,
 	}
 
 	// Iniciar workers
@@ -114,78 +119,210 @@ func (q *Queue) Enqueue(id, inputPath, outputDir, videoName string) (*Job, error
 		return nil, ErrDuplicateJobID
 	}
 	q.jobs[id] = job
+	q.publishLocked()
+	enqueued := cloneJob(job)
 	q.mu.Unlock()
 
 	q.pending <- job
 	fmt.Printf("📋 Trabajo encolado: %s (%s)\n", videoName, id)
-	return job, nil
+	return enqueued, nil
 }
 
-// GetJob obtiene el estado de un trabajo
+// GetJob obtiene una copia segura del estado de un trabajo.
 func (q *Queue) GetJob(id string) (*Job, bool) {
 	q.mu.RLock()
 	defer q.mu.RUnlock()
 	job, ok := q.jobs[id]
-	return job, ok
+	if !ok {
+		return nil, false
+	}
+	return cloneJob(job), true
 }
 
-// GetAllJobs devuelve todos los trabajos
+// GetAllJobs devuelve copias de todos los trabajos.
 func (q *Queue) GetAllJobs() []*Job {
 	q.mu.RLock()
 	defer q.mu.RUnlock()
+	return q.snapshotLocked()
+}
+
+func cloneJob(job *Job) *Job {
+	if job == nil {
+		return nil
+	}
+	cloned := *job
+	if job.StartedAt != nil {
+		t := *job.StartedAt
+		cloned.StartedAt = &t
+	}
+	if job.FinishedAt != nil {
+		t := *job.FinishedAt
+		cloned.FinishedAt = &t
+	}
+	if job.Result != nil {
+		result := *job.Result
+		if job.Result.Qualities != nil {
+			result.Qualities = make([]string, len(job.Result.Qualities))
+			copy(result.Qualities, job.Result.Qualities)
+		}
+		cloned.Result = &result
+	}
+	return &cloned
+}
+
+func cloneJobs(jobs []*Job) []*Job {
+	cloned := make([]*Job, len(jobs))
+	for i, job := range jobs {
+		cloned[i] = cloneJob(job)
+	}
+	return cloned
+}
+
+func (q *Queue) snapshotLocked() []*Job {
 	jobs := make([]*Job, 0, len(q.jobs))
 	for _, job := range q.jobs {
-		jobs = append(jobs, job)
+		jobs = append(jobs, cloneJob(job))
 	}
 	return jobs
+}
+
+// publishLocked emite un snapshot a cada suscriptor sin bloquear la cola.
+// Si un suscriptor está lento se descarta su snapshot pendiente y se entrega
+// el más reciente (coalescencia). Debe llamarse con q.mu tomado.
+func (q *Queue) publishLocked() {
+	if q.closed || len(q.subscribers) == 0 {
+		return
+	}
+	base := q.snapshotLocked()
+	for ch := range q.subscribers {
+		select {
+		case <-ch:
+		default:
+		}
+		snapshot := cloneJobs(base)
+		select {
+		case ch <- snapshot:
+		default:
+		}
+	}
+}
+
+// Subscribe registra un suscriptor que recibe un snapshot de todos los
+// trabajos ante cada cambio de estado o progreso. El canal no bloquea a la
+// cola: si el consumidor se atrasa, los snapshots pendientes se colapsan al
+// último. El canal se cierra al llamar la función cancel o al cerrar la cola.
+func (q *Queue) Subscribe() (<-chan []*Job, func()) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	ch := make(chan []*Job, 1)
+	if q.closed {
+		close(ch)
+		return ch, func() {}
+	}
+	q.subscribers[ch] = struct{}{}
+
+	var once sync.Once
+	cancel := func() {
+		once.Do(func() {
+			q.mu.Lock()
+			defer q.mu.Unlock()
+			if _, ok := q.subscribers[ch]; ok {
+				delete(q.subscribers, ch)
+				close(ch)
+			}
+		})
+	}
+	return ch, cancel
+}
+
+func (q *Queue) updateProgress(id string, progress int) {
+	if progress < 0 {
+		progress = 0
+	}
+	if progress > 100 {
+		progress = 100
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	job, ok := q.jobs[id]
+	if !ok || job.Status != StatusProcessing {
+		return
+	}
+	if progress <= job.Progress {
+		return
+	}
+	job.Progress = progress
+	q.publishLocked()
 }
 
 // worker procesa trabajos de la cola
 func (q *Queue) worker(id int) {
 	defer q.wg.Done()
-	for job := range q.pending {
-		fmt.Printf("🔧 Worker %d procesando: %s\n", id, job.VideoName)
+	for queued := range q.pending {
+		jobID := queued.ID
 
 		q.mu.Lock()
+		job, ok := q.jobs[jobID]
+		if !ok {
+			q.mu.Unlock()
+			continue
+		}
 		job.Status = StatusProcessing
 		now := time.Now()
 		job.StartedAt = &now
+		inputPath := job.InputPath
+		outputDir := job.OutputDir
+		videoName := job.VideoName
+		q.publishLocked()
 		q.mu.Unlock()
 
-		// Ejecutar transcodificación
-		result, err := q.transcode(q.ctx, job.InputPath, job.OutputDir)
+		fmt.Printf("🔧 Worker %d procesando: %s\n", id, videoName)
 
-		q.mu.Lock()
-		finishedAt := time.Now()
-		job.FinishedAt = &finishedAt
-		if err != nil {
-			job.Status = StatusFailed
-			job.Error = err.Error()
-			fmt.Printf("❌ Worker %d falló en: %s - %v\n", id, job.VideoName, err)
-		} else {
-			job.Status = StatusCompleted
-			job.Progress = 100
-			job.Result = result
-			fmt.Printf("✅ Worker %d completó: %s\n", id, job.VideoName)
+		// Ejecutar transcodificación notificando progreso 0-100.
+		result, err := q.transcode(q.ctx, inputPath, outputDir, func(progress int) {
+			q.updateProgress(jobID, progress)
+		})
+		q.finishJob(id, jobID, videoName, result, err)
+	}
+}
 
-			// Verificar que el manifest.mpd existe y tiene contenido válido antes de borrar el original
-			manifestPath := filepath.Join(job.OutputDir, "manifest.mpd")
-			if _, err := os.Stat(manifestPath); err == nil {
-				info, err := os.Stat(manifestPath)
-				if err == nil && info.Size() > 0 {
-					fmt.Printf("♻️ Borrando archivo original para ahorrar espacio: %s\n", job.InputPath)
-					if removeErr := os.Remove(job.InputPath); removeErr != nil {
-						fmt.Printf("⚠️ No se pudo borrar el archivo original: %v\n", removeErr)
-					}
-				} else {
-					fmt.Printf("⚠️ No se borra el original: manifest.mpd vacío o corrupto\n")
+func (q *Queue) finishJob(workerID int, jobID, videoName string, result *TranscodeResult, err error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	job, ok := q.jobs[jobID]
+	if !ok {
+		return
+	}
+	finishedAt := time.Now()
+	job.FinishedAt = &finishedAt
+	if err != nil {
+		job.Status = StatusFailed
+		job.Error = err.Error()
+		fmt.Printf("❌ Worker %d falló en: %s - %v\n", workerID, videoName, err)
+	} else {
+		job.Status = StatusCompleted
+		job.Progress = 100
+		job.Result = result
+		fmt.Printf("✅ Worker %d completó: %s\n", workerID, videoName)
+
+		// Verificar que el manifest.mpd existe y tiene contenido válido antes de borrar el original
+		manifestPath := filepath.Join(job.OutputDir, "manifest.mpd")
+		if _, err := os.Stat(manifestPath); err == nil {
+			info, err := os.Stat(manifestPath)
+			if err == nil && info.Size() > 0 {
+				fmt.Printf("♻️ Borrando archivo original para ahorrar espacio: %s\n", job.InputPath)
+				if removeErr := os.Remove(job.InputPath); removeErr != nil {
+					fmt.Printf("⚠️ No se pudo borrar el archivo original: %v\n", removeErr)
 				}
 			} else {
-				fmt.Printf("⚠️ No se borra el original: manifest.mpd no existe\n")
+				fmt.Printf("⚠️ No se borra el original: manifest.mpd vacío o corrupto\n")
 			}
+		} else {
+			fmt.Printf("⚠️ No se borra el original: manifest.mpd no existe\n")
 		}
-		q.mu.Unlock()
 	}
+	q.publishLocked()
 }
 
 // Close cierra la cola, cancela el trabajo en curso y espera a que los
@@ -194,6 +331,10 @@ func (q *Queue) Close() {
 	q.closeOnce.Do(func() {
 		q.mu.Lock()
 		q.closed = true
+		for ch := range q.subscribers {
+			delete(q.subscribers, ch)
+			close(ch)
+		}
 		q.mu.Unlock()
 
 		// Cancelar primero para desbloquear cualquier FFmpeg en vuelo.

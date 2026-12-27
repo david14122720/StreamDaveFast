@@ -128,6 +128,9 @@ func shouldGzip(contentType string) bool {
 	}
 	contentType = strings.TrimSpace(strings.ToLower(contentType))
 	switch contentType {
+	case "text/event-stream":
+		// SSE must stream unencoded so each event flushes immediately.
+		return false
 	case "application/json",
 		"application/javascript",
 		"application/dash+xml",

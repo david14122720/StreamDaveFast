@@ -7,8 +7,10 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -16,6 +18,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -62,6 +65,13 @@ var (
 
 var queue *processor.Queue
 
+func init() {
+	// Registrar el MIME estándar del manifest PWA (algunos hosts no lo traen).
+	if err := mime.AddExtensionType(".webmanifest", "application/manifest+json"); err != nil {
+		log.Printf("No se pudo registrar el MIME de .webmanifest: %v", err)
+	}
+}
+
 // VideoInfo contiene la información de un video para la API
 type VideoInfo struct {
 	Name        string `json:"name"`
@@ -90,7 +100,7 @@ func main() {
 	authUser := os.Getenv("APP_USER")
 	authPasswordHash := os.Getenv("APP_PASSWORD_HASH")
 	if authUser == "" || authPasswordHash == "" {
-		log.Fatal("Configuración incompleta: debes definir APP_USER y APP_PASSWORD_HASH en el entorno (ver .env.example)")
+		log.Fatal("Configuración incompleta: debes definir APP_USER y APP_PASSWORD_HASH en el entorno (ver environment.example)")
 	}
 
 	// Verificar FFmpeg
@@ -127,7 +137,7 @@ func main() {
 	defer queue.Close()
 
 	mux := newMux()
-	port := serverPort
+	port := resolveServerPort()
 	localIP := getLocalIP()
 
 	fmt.Println("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
@@ -155,6 +165,15 @@ func main() {
 	log.Fatal(srv.ListenAndServe())
 }
 
+// resolveServerPort devuelve el puerto de escucha: PORT del entorno si está
+// definido, o serverPort (8080) por defecto.
+func resolveServerPort() string {
+	if p := strings.TrimSpace(os.Getenv("PORT")); p != "" {
+		return p
+	}
+	return serverPort
+}
+
 // newMux registra todas las rutas de la aplicación.
 func newMux() *http.ServeMux {
 	mux := http.NewServeMux()
@@ -167,6 +186,7 @@ func newMux() *http.ServeMux {
 	mux.HandleFunc("/api/process/all", handleProcessAllVideos)
 	mux.HandleFunc("/api/jobs", handleListJobs)
 	mux.HandleFunc("/api/jobs/", handleGetJob)
+	mux.HandleFunc("/api/events", handleEvents)
 	mux.HandleFunc("/api/delete", handleDeleteVideo)
 	mux.HandleFunc("/api/stats", handleStats)
 
@@ -176,8 +196,16 @@ func newMux() *http.ServeMux {
 	// Servir videos directos con soporte de Range requests
 	mux.HandleFunc("/Videos/", handleVideoFiles)
 
-	// Servir archivos estáticos del frontend
-	mux.Handle("/", http.FileServer(http.Dir("./")))
+	// Servir archivos estáticos del frontend. El service worker y el manifest
+	// PWA deben revalidarse siempre para que los clientes detecten cambios;
+	// el resto (index.html, assets) conserva el comportamiento por defecto.
+	staticHandler := http.FileServer(http.Dir("./"))
+	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/sw.js" || r.URL.Path == "/manifest.webmanifest" {
+			w.Header().Set("Cache-Control", "no-cache")
+		}
+		staticHandler.ServeHTTP(w, r)
+	}))
 
 	return mux
 }
@@ -201,7 +229,9 @@ func hashPasswordFromReader(r io.Reader) (string, error) {
 }
 
 // authMiddleware protege todas las rutas con Basic Auth, excepto /health
-// (el handler de /health solo responde 200 a GET; otros métodos dan 405).
+// (el handler de /health solo responde 200 a GET; otros métodos dan 405) y
+// /sw.js (el navegador pide el script del service worker sin credenciales
+// Basic Auth; es un archivo público sin secretos).
 // Los headers Authorization válidos se cachean en memoria para no repetir
 // bcrypt en cada petición de segmento. Las verificaciones bcrypt de
 // credenciales no cacheadas pasan por un rate limiter global para que un
@@ -219,7 +249,7 @@ func newAuthMiddleware(username, passwordHash string, next http.Handler, now fun
 	expectedHash := []byte(passwordHash)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/health" {
+		if r.URL.Path == "/health" || r.URL.Path == "/sw.js" {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -387,11 +417,8 @@ func handleDASHFiles(w http.ResponseWriter, r *http.Request) {
 	// Aplica a DASH (.m4s) y HLS (.ts) — los manifests nunca se cachean
 	// (son pequeños y deben leerse frescos para invalidación).
 	if ext == ".m4s" || ext == ".ts" {
-		if data, ok := segCache.Get(filePath); ok {
-			w.Header().Set("X-Cache", "HIT-RAM")
-			w.Header().Set("Content-Type", contentTypeFor(ext))
-			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-			w.Write(data)
+		if data, ok := segCache.GetFresh(filePath); ok {
+			serveSegment(w, r, filePath, data, "HIT-RAM")
 			return
 		}
 
@@ -400,12 +427,12 @@ func handleDASHFiles(w http.ResponseWriter, r *http.Request) {
 		if err == nil {
 			fmt.Printf("📥 RAM Cache: Cargando %s\n", filePath)
 			segCache.Put(filePath, data)
+			// Read-ahead: al servir un MISS desde disco, precalentar el
+			// siguiente segmento secuencial en RAM sin bloquear la respuesta.
+			warmNextSegment(filePath)
 
 			// Servir el dato que ya tenemos en memoria (evitamos el doble read de ServeFile)
-			w.Header().Set("X-Cache", "MISS-RAM-DOWNLOADED")
-			w.Header().Set("Content-Type", contentTypeFor(ext))
-			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-			w.Write(data)
+			serveSegment(w, r, filePath, data, "MISS-RAM-DOWNLOADED")
 			return
 		} else {
 			fmt.Printf("⚠️ RAM Cache Error: No se pudo leer %s: %v\n", filePath, err)
@@ -439,13 +466,151 @@ func handleDASHFiles(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "public, max-age=86400, immutable")
 	}
 
-	if info, statErr := os.Stat(filePath); statErr != nil || info.IsDir() {
+	info, statErr := os.Stat(filePath)
+	if statErr != nil || info.IsDir() {
 		http.Error(w, "Archivo no encontrado", http.StatusNotFound)
 		return
 	}
+	// ETag fuerte para manifests/thumbnails: http.ServeFile respeta el ETag
+	// predefinido y responde 304 a If-None-Match en GET/HEAD.
+	w.Header().Set("ETag", etagFromFileInfo(info))
 
 	// Usar http.ServeFile para activar 'sendfile' en el fallback
 	http.ServeFile(w, r, filePath)
+}
+
+// etagFromFileInfo builds a strong ETag from the file size and modification
+// time for files served directly from disk (manifests, sprites, VTT).
+func etagFromFileInfo(info os.FileInfo) string {
+	return fmt.Sprintf("\"%x-%x\"", info.Size(), info.ModTime().UnixNano())
+}
+
+// etagForSegment derives the strong ETag from the exact bytes served (never
+// from the on-disk stat): a stale RAM entry keeps the validator of its own
+// bytes, and once the cache is repopulated from a rewritten file the ETag
+// changes, so If-None-Match can never revalidate bytes it does not represent.
+func etagForSegment(data []byte) string {
+	sum := fnv.New64a()
+	_, _ = sum.Write(data)
+	return fmt.Sprintf("\"%x-%x\"", len(data), sum.Sum64())
+}
+
+// parseByteRange parses a single Range header ("bytes=start-end", "bytes=start-"
+// or "bytes=-suffix") against size. ok is false for malformed, multi-range or
+// unsatisfiable specs, which callers answer with 416.
+func parseByteRange(header string, size int64) (start, end int64, ok bool) {
+	if size <= 0 || !strings.HasPrefix(header, "bytes=") {
+		return 0, 0, false
+	}
+	raw := strings.TrimSpace(strings.TrimPrefix(header, "bytes="))
+	if raw == "" || strings.Contains(raw, ",") {
+		return 0, 0, false
+	}
+	dash := strings.IndexByte(raw, '-')
+	if dash < 0 || strings.IndexByte(raw[dash+1:], '-') >= 0 {
+		return 0, 0, false
+	}
+	startPart := strings.TrimSpace(raw[:dash])
+	endPart := strings.TrimSpace(raw[dash+1:])
+	if startPart == "" {
+		if endPart == "" {
+			return 0, 0, false
+		}
+		suffix, err := strconv.ParseInt(endPart, 10, 64)
+		if err != nil || suffix <= 0 {
+			return 0, 0, false
+		}
+		if suffix >= size {
+			return 0, size - 1, true
+		}
+		return size - suffix, size - 1, true
+	}
+	start, err := strconv.ParseInt(startPart, 10, 64)
+	if err != nil || start < 0 || start >= size {
+		return 0, 0, false
+	}
+	if endPart == "" {
+		return start, size - 1, true
+	}
+	end, err = strconv.ParseInt(endPart, 10, 64)
+	if err != nil || end < start {
+		return 0, 0, false
+	}
+	if end >= size {
+		end = size - 1
+	}
+	return start, end, true
+}
+
+// ifNoneMatchMatches reports whether any If-None-Match value matches etag
+// using RFC 9110 weak comparison (used by If-None-Match). "*" matches any
+// current representation.
+func ifNoneMatchMatches(values []string, etag string) bool {
+	target := strings.TrimPrefix(strings.TrimSpace(etag), "W/")
+	for _, value := range values {
+		for _, candidate := range strings.Split(value, ",") {
+			candidate = strings.TrimSpace(candidate)
+			if candidate == "" {
+				continue
+			}
+			if candidate == "*" {
+				return true
+			}
+			if strings.TrimPrefix(candidate, "W/") == target {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// serveSegment serves a cached .m4s/.ts body with single-range support,
+// HEAD handling, strong ETag validation (304) and the existing cache headers.
+func serveSegment(w http.ResponseWriter, r *http.Request, filePath string, data []byte, xCache string) {
+	header := w.Header()
+	header.Set("X-Cache", xCache)
+	header.Set("Content-Type", contentTypeFor(filepath.Ext(filePath)))
+	header.Set("Cache-Control", "public, max-age=31536000, immutable")
+	header.Set("Accept-Ranges", "bytes")
+
+	etag := etagForSegment(data)
+	header.Set("ETag", etag)
+	if ifNoneMatchMatches(r.Header.Values("If-None-Match"), etag) {
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			header.Del("Content-Type")
+			header.Del("Content-Length")
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.WriteHeader(http.StatusPreconditionFailed)
+		return
+	}
+
+	size := int64(len(data))
+	isHead := r.Method == http.MethodHead
+	if rangeHeader := r.Header.Get("Range"); rangeHeader != "" {
+		start, end, ok := parseByteRange(rangeHeader, size)
+		if !ok {
+			header.Set("Content-Range", fmt.Sprintf("bytes */%d", size))
+			header.Set("Content-Length", "0")
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		length := end - start + 1
+		header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, size))
+		header.Set("Content-Length", strconv.FormatInt(length, 10))
+		w.WriteHeader(http.StatusPartialContent)
+		if !isHead {
+			_, _ = w.Write(data[start : end+1])
+		}
+		return
+	}
+
+	header.Set("Content-Length", strconv.FormatInt(size, 10))
+	w.WriteHeader(http.StatusOK)
+	if !isHead {
+		_, _ = w.Write(data)
+	}
 }
 
 // contentTypeFor returns the MIME type for the cacheable segment extensions
@@ -778,6 +943,81 @@ func handleGetJob(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(job)
+}
+
+const sseHeartbeatInterval = 15 * time.Second
+
+// handleEvents expone los cambios de la cola por Server-Sent Events.
+func handleEvents(w http.ResponseWriter, r *http.Request) {
+	handleEventsWithHeartbeat(w, r, sseHeartbeatInterval)
+}
+
+func handleEventsWithHeartbeat(w http.ResponseWriter, r *http.Request, heartbeat time.Duration) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		jsonError(w, "Método no permitido", http.StatusMethodNotAllowed)
+		return
+	}
+	if heartbeat <= 0 {
+		heartbeat = sseHeartbeatInterval
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		jsonError(w, "Streaming no soportado", http.StatusInternalServerError)
+		return
+	}
+	if queue == nil {
+		jsonError(w, "Cola no disponible", http.StatusServiceUnavailable)
+		return
+	}
+
+	// Suscribirse antes de leer el snapshot inicial evita perder cambios
+	// concurrentes entre ambas operaciones.
+	events, cancel := queue.Subscribe()
+	defer cancel()
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+
+	writeJobs := func(jobs []*processor.Job) bool {
+		data, err := json.Marshal(jobs)
+		if err != nil {
+			return false
+		}
+		if _, err := fmt.Fprintf(w, "event: jobs\ndata: %s\n\n", data); err != nil {
+			return false
+		}
+		flusher.Flush()
+		return true
+	}
+
+	if !writeJobs(queue.GetAllJobs()) {
+		return
+	}
+
+	ticker := time.NewTicker(heartbeat)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case jobs, ok := <-events:
+			if !ok {
+				return
+			}
+			if !writeJobs(jobs) {
+				return
+			}
+		case <-ticker.C:
+			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
 }
 
 // sanitizeName limpia el nombre del archivo para usarlo como directorio
