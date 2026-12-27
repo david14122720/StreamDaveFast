@@ -6,10 +6,10 @@ streamforge
 Videos/
 processed/
 
-# Entorno (solo local; .env.example sí se versiona)
+# Entorno (solo local; environment.example es la plantilla versionada)
 .env
 .env.*
-!.env.example
+!environment.example
 
 # IDE
 .idea/
@@ -26,3 +26,12 @@ Thumbs.db
 .claude/
 .atl/
 skills-lock.json
+
+# Documentación y tareas de desarrollo interno (no se publica)
+odd/
+AGENTS.md
+CLAUDE.md
+stack.md
+consejos.md
+dokploy.md
+hallasgos.md

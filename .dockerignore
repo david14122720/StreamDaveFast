@@ -2,10 +2,10 @@
 .git
 .gitignore
 
-# Entorno y secretos (solo local; .env.example sí entra al contexto)
+# Entorno y secretos (solo local; environment.example es la plantilla)
 .env
 .env.*
-!.env.example
+!environment.example
 
 # Datos de la aplicación (se montan como volúmenes)
 Videos
